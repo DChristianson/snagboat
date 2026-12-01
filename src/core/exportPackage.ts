@@ -90,7 +90,9 @@ otherwise; a reader should ignore fields and record types it doesn't know.
 
 - \`sessionId\` joins events to \`sessions.jsonl\`. A subagent's events carry its \`agentId\`.
 - Commits are keyed by \`sha\`, branches, checkouts, plan items and transitions by \`id\`. A
-  transition's \`item\` is its plan item's \`id\`.
+  transition's \`item\` is its plan item's \`id\`. Ids Snagboat makes by hashing (checkouts,
+  links, markdown plan items and their transitions) are numbered for this export only
+  (\`checkout-1\`, \`link-1\`, \`md-1\`), like the placeholders below.
 - \`links.jsonl\` connects them: each link has a \`from\` and a \`to\` (a \`type\` and an \`id\`), a
   \`kind\` (\`made\`, \`worked-on\`, \`touched\` with \`how\`, \`references\`, \`merged\`, \`made-in\`)
   and a \`confidence\`: \`observed\` when the records show it directly, \`inferred\` when it was
