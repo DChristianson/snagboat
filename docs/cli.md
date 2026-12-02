@@ -71,7 +71,7 @@ The new mount hides the transcripts the container kept so far. `scripts/devconta
 snagboat export --out ~/exports/acme                       # the repository containing this folder, everything the store holds
 snagboat export --project ~/src/acme --out ~/exports/acme --name acme --since 2026-11-01
 snagboat export --out ~/exports/acme --text none           # structure only: counts, kinds, times, relative paths, links
-snagboat export --out ~/exports/acme --rule email=rewrite --rule sha=rewrite   # decide whole rules for this run
+snagboat export --out ~/exports/acme --rule email=rewrite --rule sha=rewrite   # pre-fill whole rules in the review
 snagboat export --out ~/exports/acme --rewrite-all         # rewrite everything the filter finds (what you decided to keep stays)
 snagboat export --out ~/exports/acme --no-filter           # the records as stored, for your own use
 snagboat export --out ~/exports/acme --match /workspaces/acme # and sessions a dev container recorded at another path
