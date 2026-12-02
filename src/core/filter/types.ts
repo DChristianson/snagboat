@@ -4,7 +4,7 @@
  * returns.
  */
 
-/** What happens to a rule's values. review: you decide each; rewrite and keep: unless you decided otherwise; off: the rule doesn't run. */
+/** What a rule does with its values. review: you decide each; rewrite and keep: what it suggests for each, until you decide; off: the rule doesn't run. */
 export type Action = 'review' | 'rewrite' | 'keep' | 'off';
 
 /** A decision on one value. */

@@ -44,7 +44,7 @@ import { listUserStores, UserStore } from './userStore';
  * snagboat export (docs/design/export.md, "The command"): plumbing. It selects one project's
  * records from the per-user store, runs them through the privacy filter (core/filter, by way of
  * the one adapter that knows the records' fields, exportFields.ts), and either writes the export
- * folder or, while values the filter found are undecided, writes nothing and returns them for
+ * folder or, while values the filter found are unconfirmed, writes nothing and returns them for
  * review. It reads no git, no bd and no transcripts. In the store it writes only the filter's
  * state, in the project's own folder: its decisions, and the review file while one is pending.
  *
@@ -121,9 +121,9 @@ export type ExportResult =
       message: string;
       /** The review file, in the project's folder of the store: it holds the values. */
       reviewFile: string;
-      /** The values still to decide. */
+      /** The values still to confirm. */
       pending: ReviewItem[];
-      /** How many values each rule has undecided. */
+      /** How many values each rule has unconfirmed. */
       pendingByRule: Record<string, number>;
       selection: ExportSelection;
       notes: string[];
@@ -463,7 +463,7 @@ function filterStateDir(selected: Selected[], project: string): string {
   return (selected.find((s) => s.store.folder && same(s.store.folder, project)) ?? selected[0]).store.dir;
 }
 
-/** Runs one export. Writes nothing while values are undecided, or when a check fails. */
+/** Runs one export. Writes nothing while values are unconfirmed, or when a check fails. */
 export async function exportProject(opts: ExportOptions): Promise<ExportResult> {
   const notes: string[] = [];
   const now = opts.now ?? new Date();
@@ -509,20 +509,27 @@ export async function exportProject(opts: ExportOptions): Promise<ExportResult> 
   const text = opts.text ?? 'redacted';
   exportRecords(input, (s) => (filter.scan(s), s), { text });
 
-  // Decisions: what the review file says now, folded into what was decided before.
+  // Decisions: what the review file says now, folded (once confirmed) into what was decided before.
   const stateDir = filterStateDir(selected, project);
-  const folded = foldReviewFile(stateDir, now);
+  let folded: ReturnType<typeof foldReviewFile>;
+  try {
+    folded = foldReviewFile(stateDir, now);
+  } catch (err) {
+    const message = `${err instanceof Error ? err.message : String(err)}. It's the review file: fix it, or delete it to start the review again.`;
+    return { ok: false, reason: 'refused', message, selection, notes };
+  }
   for (const p of folded.problems) notes.push(`review file: ${p}`);
   const decisions = loadDecisions(stateDir);
-  const pending = filter.settle((id) => decisions.get(id));
+  // A reviewed run writes nothing until every value found, kept ones too, has been confirmed.
+  const pending = filter.settle((id) => decisions.get(id), { confirm: mode === 'reviewed' });
   if (pending.length > 0) {
-    const reviewFile = writeReviewFile(stateDir, project, pending, now);
+    const reviewFile = writeReviewFile(stateDir, project, pending, now, folded.edits);
     const pendingByRule: Record<string, number> = {};
     for (const p of pending) pendingByRule[p.rule] = (pendingByRule[p.rule] ?? 0) + 1;
     return {
       ok: false,
       reason: 'review',
-      message: `${pending.length} value${pending.length === 1 ? '' : 's'} the privacy filter found need${pending.length === 1 ? 's' : ''} a decision before anything is exported.`,
+      message: `${pending.length} value${pending.length === 1 ? '' : 's'} the privacy filter found need${pending.length === 1 ? 's' : ''} confirming before anything is exported.`,
       reviewFile,
       pending,
       pendingByRule,
@@ -557,7 +564,8 @@ export async function exportProject(opts: ExportOptions): Promise<ExportResult> 
     fs.rmSync(temp, { recursive: true, force: true });
     fs.rmSync(zipTemp, { force: true });
   }
-  removeReviewFile(stateDir);
+  // --rewrite-all and --no-filter skip the review; they don't throw away one that's under way.
+  if (mode === 'reviewed' || folded.edits.size === 0) removeReviewFile(stateDir);
   return { ok: true, out, manifest, ...(opts.zip ? { zipFile } : {}), selection, files: files.map((f) => f.file), notes };
 }
 
@@ -585,14 +593,20 @@ export function exportSummaryText(r: Extract<ExportResult, { ok: true }>): strin
   return lines.join('\n') + '\n';
 }
 
-/** What `snagboat export` prints while values are undecided. */
+/** What each rule suggests for its pending values. */
+const suggestionText = (items: ReviewItem[]) => {
+  const s = items[0]?.suggested;
+  return s === 'rewrite' ? 'suggested: rewrite' : s === 'keep' ? 'suggested: keep' : 'you decide';
+};
+
+/** What `snagboat export` prints while values are unconfirmed. */
 export function reviewSummaryText(r: Extract<ExportResult, { reason: 'review' }>): string {
   const lines = [
     `Nothing exported: ${r.message}`,
-    ...Object.entries(r.pendingByRule).map(([rule, n]) => `  ${rule}: ${plural(n, 'value')}`),
+    ...Object.entries(r.pendingByRule).map(([rule, n]) => `  ${rule}: ${plural(n, 'value')} (${suggestionText(r.pending.filter((p) => p.rule === rule))})`),
     `Review file (in Snagboat's store, never in the project; it holds the values): ${r.reviewFile}`,
-    '  Set each item\'s "decision" to "rewrite" or "keep" and run the export again; decisions are kept for later exports.',
-    '  Or decide a whole rule: --rule <rule>=rewrite (or keep), or --rewrite-all.',
+    '  Each "decision" is "rewrite", "keep" or, for you to fill in, null. Change what you disagree with, set "confirmed" to true and run the export again; decisions are kept for later exports.',
+    '  To pre-fill a whole rule: --rule <rule>=rewrite (or keep). To skip this list: --rewrite-all.',
   ];
   for (const n of r.notes) lines.push(`note: ${n}`);
   return lines.join('\n') + '\n';

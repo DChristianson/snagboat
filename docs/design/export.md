@@ -56,7 +56,7 @@ Everything is JSON Lines, apart from the manifest, so a large project streams an
 
 *Rebuilt under `snagboat-93b.11` (November 24, 2026). The first version ran some thirty rules in sequence over each string, each hiding its output from the next, detected everything a second time in a final check, and kept its policy inline in each rule, so every fix touched many files. This replaces it.*
 
-**It's your data, and your decision to export it.** The filter is decision support: it finds values that might hurt you or your project if they left your machine, shows you each one with where it appears, and rewrites the ones you say to. It doesn't promise to catch everything, and it doesn't decide for you. By default nothing is written until you've decided every value it found.
+**It's your data, and your decision to export it.** The filter is decision support: it finds values that might hurt you or your project if they left your machine, shows you each one with where it appears, and rewrites the ones you say to. It doesn't promise to catch everything, and it doesn't decide for you. By default nothing is written until you've confirmed every value it found, the ones a rule would keep included.
 
 The filter lives in `src/core/filter/` and knows nothing about exports: it imports nothing from the export code. The export hands it strings and writes back what it returns. One adapter, `src/core/exportFields.ts`, is the only code that knows the export's record structure: which fields of each record are free text, which name people, which are ids. `src/core/exportProject.ts` is plumbing: select the records, run them through the adapter and the filter, and either write the package or return what's still to be decided.
 
@@ -119,9 +119,9 @@ It groups matches by rule and value into **review items**, each with how often i
 ### Actions, and how one is chosen
 
 A rule's action is one of:
-- `review`: you decide each value; until you have, nothing is written.
-- `rewrite`: values are replaced, unless you decided to keep one.
-- `keep`: values are kept, unless you decided to rewrite one.
+- `review`: you decide each value.
+- `rewrite`: suggests replacing each value.
+- `keep`: suggests keeping each value.
 - `off`: the rule doesn't run.
 
 Each layer overrides the one before:
@@ -130,26 +130,29 @@ Each layer overrides the one before:
 3. the command line: `--rule <id>=<action>` (repeatable), `--rewrite-all` (every rule `rewrite`), `--no-filter` (every rule `off`). A `--rule` beats `--rewrite-all` for its rule; `--no-filter` takes neither;
 4. your decision on a value.
 
+In a reviewed run (neither `--rewrite-all` nor `--no-filter`), an action only suggests: `rewrite` and `keep` pre-fill the review's decisions, and no rule acts on a value you haven't confirmed (`snagboat-93b.12`). If the first list is too long, the rules are too broad; that's worth seeing, not hiding.
+
 ### Decisions
 
-Decisions are kept per workspace in the store, in the project's own folder: `~/.snagboat/data/workspaces/<key>/export-decisions.json`. Each is keyed by a hash of its rule and value, so the file never holds the values. A later export asks only about values you haven't decided.
+Decisions are kept per workspace in the store, in the project's own folder: `~/.snagboat/data/workspaces/<key>/export-decisions.json`. Each is keyed by a hash of its rule and value, so the file never holds the values. A later export shows only values you haven't confirmed.
 
-**Reviewing.** When values are undecided, the export writes nothing. It writes a review file, `export-review.json`, in the same folder of the store (it holds the values, so never in the project), prints where it is and how many values each rule found, and exits 3. Each item has its rule, value, count, a few snippets and `"decision": null`:
+**Reviewing.** While any value is unconfirmed, the export writes nothing. It writes a review file, `export-review.json`, in the same folder of the store (it holds the values, so never in the project), prints where it is and how many values each rule found, and exits 3. Each item has its rule, value, count, a few snippets, its rule's suggestion (`suggested`) and a `decision` pre-filled with it: `null` for a rule set to `review`, which come first:
 
 ```json
 {
   "version": 1,
   "project": "/Users/dave/workspace/acme-app",
   "createdAt": "2026-11-24T18:00:00.000Z",
-  "help": "Set each decision to \"rewrite\" or \"keep\", then run the export again. ...",
+  "help": "Every value the filter found and you haven't confirmed. ...",
+  "confirmed": false,
   "items": [
     { "id": "3f9a0c21…", "rule": "email", "category": "Entities", "value": "robin@example.org", "count": 4,
-      "becomes": "[email-N]", "snippets": ["…please mail robin@example.org about the…"], "decision": null }
+      "becomes": "[email-N]", "snippets": ["…please mail robin@example.org about the…"], "suggested": null, "decision": null }
   ]
 }
 ```
 
-Set each `decision` to `"rewrite"` or `"keep"` and run the export again. It folds those into the decisions file, asks again only about what's still `null`, and once nothing is undecided writes the export and removes the review file. `--rewrite-all` or a `--rule` settles a run without deciding values one by one. The review file and the decisions are the core's (the CLI and VS Code are thin clients). A review page in VS Code comes later; until then **Export Project...** says how many values are undecided, with a button that opens the review file.
+Change what you disagree with, fill in the `null`s, set `confirmed` to `true` and run the export again. It folds the decisions into the decisions file, asks again only about what's still `null`, and once nothing is unconfirmed writes the export and removes the review file. Until `confirmed` is `true` nothing is folded; what you changed is carried into the next review file, and a file that isn't valid JSON stops the export rather than being overwritten. A `--rule` pre-fills a whole rule; only `--rewrite-all` and `--no-filter` skip the review (and leave one that's under way, when you've changed it, where it is). The review file and the decisions are the core's (the CLI and VS Code are thin clients). A review page in VS Code comes later; until then **Export Project...** says how many values are unconfirmed, with a button that opens the review file.
 
 ### No longer done
 
@@ -423,7 +426,7 @@ interface ExportManifest {
   counts: { days: number; events: number; sessions: number; findings: number; commits: number; branches: number;
             checkouts: number; planItems: number; transitions: number; links: number };
   snagboatVersion: string;
-  /** reviewed: every rule ran, each value decided. rewrite-all: --rewrite-all. none: --no-filter. */
+  /** reviewed: every rule ran, each value confirmed. rewrite-all: --rewrite-all. none: --no-filter. */
   filter: 'reviewed' | 'rewrite-all' | 'none';
   /** Distinct values each rule found and rewrote or kept, by rule id; rules that found nothing are left out. */
   rules: Record<string, { rewritten: number; kept: number }>;
@@ -485,12 +488,12 @@ snagboat export --project <dir> --out <dir> [--name <name>] [--since <date>] [--
                 [--match <path>]... [--zip] [--json]
 ```
 
-- It only reads the store: one workspace's `events/`, `git.jsonl`, `plan.jsonl`, `links.jsonl` and findings, with or without the core running. It runs no git and no bd, and reads no transcript. The one thing it writes in the store is the filter's state, in the project's own folder: its decisions and, while values are undecided, the review file.
+- It only reads the store: one workspace's `events/`, `git.jsonl`, `plan.jsonl`, `links.jsonl` and findings, with or without the core running. It runs no git and no bd, and reads no transcript. The one thing it writes in the store is the filter's state, in the project's own folder: its decisions and, while values are unconfirmed, the review file.
 - `--project` defaults to the current folder's repository (the nearest folder with a `.git`). Records are selected when their workspace is the project, inside it, another worktree of its repository, or a `--match` path. Without git, another worktree is a workspace whose `git.jsonl` has the project's root commit and whose `.git` file points into the same repository (a separate clone, with its own `.git` folder, isn't one); its working tree is where its checkouts happened. These are factory-clock#31's rules, applied to the store Snagboat knows.
 - `--out` must be outside the project and its worktrees, so an export never gets committed. Since the command runs no git, it can't ask what's ignored: the one place inside allowed is under the project's `.snagboat/` folder, where it writes a `.gitignore` for the export (as the beads exporter does for `.snagboat/beads/`).
-- It prints what it wrote and how many values each rule rewrote and kept; `--json` prints `manifest.json`. While values are undecided it writes nothing, prints where the review file is and how many values each rule found, and exits 3 ([Decisions](#decisions)).
+- It prints what it wrote and how many values each rule rewrote and kept; `--json` prints `manifest.json`. While values are unconfirmed it writes nothing, prints where the review file is and how many values each rule found, and exits 3 ([Decisions](#decisions)).
 - `--zip` also writes `<out>.zip`, the export folder only, stamped with the manifest's time so the same store zips to the same bytes.
-- In VS Code: **Snagboat: Export Project...** runs it for the window's folder and writes the zip (the export is usually for sending). While values are undecided it says how many, with a button that opens the review file; a review page comes later.
+- In VS Code: **Snagboat: Export Project...** runs it for the window's folder and writes the zip (the export is usually for sending). While values are unconfirmed it says how many, with a button that opens the review file; a review page comes later.
 - Factory Clock loads an export folder or zip as it loads daily event files today, and its scrape script takes `--from-export <dir|zip>` in place of `--events`.
 
 ## Build order

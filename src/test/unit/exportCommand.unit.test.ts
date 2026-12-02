@@ -161,6 +161,14 @@ const opts = (over: Partial<ExportOptions> = {}): ExportOptions => ({
 /** --rewrite-all: every value found rewritten, so nothing waits for review. */
 const all = (over: Partial<ExportOptions> = {}) => opts({ rewriteAll: true, ...over });
 
+/** Confirms the pending review file as it stands, or with the given decisions filled in. */
+function confirm(decide: (i: ReviewFile['items'][number]) => 'rewrite' | 'keep' | null = (i) => i.decision) {
+  const file = path.join(STATE(), REVIEW_FILE);
+  const review = JSON.parse(fs.readFileSync(file, 'utf8')) as ReviewFile;
+  for (const i of review.items) i.decision = decide(i);
+  fs.writeFileSync(file, JSON.stringify({ ...review, confirmed: true }));
+}
+
 /** The project's folder of the store, which keeps the filter's decisions and review file. */
 const STATE = () => workspaceStoreDir(SNAGBOAT_HOME, PROJECT);
 
@@ -280,7 +288,7 @@ async function main() {
     assert.ok(commits[1].body!.includes('Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>'), 'an agent is no person: its trailer stays');
   });
 
-  test('writes nothing while values are undecided: a review file in the store, and a rerun with decisions writes', async () => {
+  test('writes nothing until every value is confirmed: a review file in the store, and a rerun with decisions writes', async () => {
     setUp();
     ok(await exportProject(all()));
     const before = walk(OUT).map((f) => read(f)).join('\n');
@@ -288,10 +296,30 @@ async function main() {
     assert.ok(!r.ok && r.reason === 'review', JSON.stringify(r).slice(0, 300));
     assert.strictEqual(walk(OUT).map((f) => read(f)).join('\n'), before, 'an earlier export is left as it was');
     assert.strictEqual(r.reviewFile, path.join(STATE(), REVIEW_FILE), 'in the project\'s folder of the store, never the project');
-    assert.ok(r.pendingByRule.email >= 1 && r.pendingByRule['project-path'] >= 1 && !('deny' in r.pendingByRule) && !('sha' in r.pendingByRule), JSON.stringify(r.pendingByRule));
+    assert.ok(r.pendingByRule.email >= 1 && r.pendingByRule['project-path'] >= 1 && r.pendingByRule.deny >= 1 && r.pendingByRule.sha >= 1, JSON.stringify(r.pendingByRule));
     const review = JSON.parse(fs.readFileSync(r.reviewFile, 'utf8')) as ReviewFile;
     assert.strictEqual(review.project, PROJECT);
     assert.strictEqual(review.items.length, r.pending.length);
+    assert.strictEqual(review.confirmed, false);
+    assert.ok(review.items.every((i) => i.decision === (i.rule === 'deny' ? 'rewrite' : i.rule === 'sha' || i.rule === 'remote' ? 'keep' : null)), 'pre-filled with each rule\'s default');
+    assert.ok(review.items.filter((i) => i.rule === 'sha').every((i) => i.snippets.length > 0 && i.value), 'kept values are listed too');
+
+    // Filled in but not confirmed: still nothing written, and the edits are carried over.
+    const same = review.items.find((i) => i.rule === 'sha')!;
+    same.decision = 'rewrite';
+    fs.writeFileSync(r.reviewFile, JSON.stringify(review));
+    const un = await exportProject(opts());
+    assert.ok(!un.ok && un.reason === 'review' && un.pending.length === r.pending.length);
+    const again = JSON.parse(fs.readFileSync(r.reviewFile, 'utf8')) as ReviewFile;
+    assert.strictEqual(again.items.find((i) => i.id === same.id)!.decision, 'rewrite');
+    same.decision = 'keep';
+    // --rewrite-all skips the review without losing it; a broken file is left alone.
+    ok(await exportProject(all()));
+    assert.ok(fs.existsSync(r.reviewFile));
+    fs.writeFileSync(r.reviewFile, '{ broken');
+    const broken = await exportProject(opts());
+    assert.ok(!broken.ok && broken.reason === 'refused' && broken.message.includes(r.reviewFile));
+    assert.strictEqual(fs.readFileSync(r.reviewFile, 'utf8'), '{ broken');
     const email = review.items.find((i) => i.rule === 'email' && i.value === PERSON_EMAIL)!;
     assert.ok(email && email.count >= 2 && email.snippets.length >= 1 && email.decision === null && email.becomes === '[email-N]', JSON.stringify(email));
     assert.strictEqual(email.id, decisionId('email', PERSON_EMAIL));
@@ -300,8 +328,8 @@ async function main() {
     // Robin is kept; the email inside "Robin <email>" is still rewritten (nested, decided apart).
     const robin = review.items.find((i) => i.rule === 'person' && i.value === PERSON_NAME)!;
     assert.ok(robin, 'every form of the person is one value, their name');
-    for (const i of review.items) i.decision = i.rule === 'ip' ? null : i === robin ? 'keep' : 'rewrite';
-    fs.writeFileSync(r.reviewFile, JSON.stringify(review, null, 2));
+    for (const i of review.items) i.decision = i.rule === 'ip' ? null : i === robin ? 'keep' : (i.suggested ?? 'rewrite');
+    fs.writeFileSync(r.reviewFile, JSON.stringify({ ...review, confirmed: true }, null, 2));
     const r2 = await exportProject(opts());
     assert.ok(!r2.ok && r2.reason === 'review');
     assert.deepStrictEqual(r2.pending.map((p) => p.rule), ['ip']);
@@ -309,9 +337,7 @@ async function main() {
     assert.ok(!decisions.includes(PERSON_EMAIL) && !decisions.includes(IPV4), 'decisions hold hashes, never values');
     assert.strictEqual(DECISIONS_FILE, 'export-decisions.json');
 
-    const review2 = JSON.parse(fs.readFileSync(r2.reviewFile, 'utf8')) as ReviewFile;
-    review2.items[0].decision = 'rewrite';
-    fs.writeFileSync(r2.reviewFile, JSON.stringify(review2));
+    confirm(() => 'rewrite');
     const done = ok(await exportProject(opts()));
     assert.strictEqual(done.manifest.filter, 'reviewed');
     assert.ok(!fs.existsSync(r.reviewFile), 'the review file goes once nothing is undecided');
@@ -341,12 +367,24 @@ async function main() {
     setUp();
     const rewrite = { 'project-path': 'rewrite', 'home-path': 'rewrite', secret: 'rewrite', email: 'keep', phone: 'rewrite', ip: 'rewrite', 'internal-host': 'rewrite', 'unknown-hex': 'rewrite', 'high-entropy': 'rewrite', person: 'keep' };
     saveConfig(SNAGBOAT_HOME, { version: 1, defaults: { 'export.deny': [DENY], 'export.rules': rewrite }, projects: {} });
+    // In a reviewed run they only pre-fill; each value is still listed until confirmed.
+    const prefilled = async (rules?: ExportOptions['rules']) => {
+      const p = await exportProject(opts({ rules }));
+      assert.ok(!p.ok && p.reason === 'review');
+      return (JSON.parse(fs.readFileSync(p.reviewFile, 'utf8')) as ReviewFile).items;
+    };
+    assert.ok((await prefilled()).filter((i) => i.rule === 'email').every((i) => i.decision === 'keep'), 'export.rules');
+    assert.ok((await prefilled({ email: 'rewrite' })).filter((i) => i.rule === 'email').every((i) => i.decision === 'rewrite'), '--rule replaces an unedited suggestion');
+    await prefilled();
+    confirm((i) => i.decision ?? 'rewrite');
     const r = ok(await exportProject(opts()));
     assert.strictEqual(r.manifest.filter, 'reviewed');
     assert.ok(read('events/2026-11-20.jsonl').includes(PERSON_EMAIL), 'export.rules keeps emails');
-    ok(await exportProject(opts({ rules: { email: 'rewrite' } })));
+    fs.rmSync(path.join(STATE(), DECISIONS_FILE));
+    await prefilled({ email: 'rewrite', sha: 'rewrite' });
+    confirm((i) => i.decision ?? 'rewrite');
+    ok(await exportProject(opts()));
     assert.ok(!read('events/2026-11-20.jsonl').includes(PERSON_EMAIL), '--rule rewrites them');
-    ok(await exportProject(opts({ rules: { sha: 'rewrite' } })));
     assert.ok(!read('events/2026-11-20.jsonl').includes(SHA2.slice(0, 8)) && read('git/commits.jsonl').includes('[commit-'), '--rule sha=rewrite');
     saveConfig(SNAGBOAT_HOME, { version: 1, defaults: { 'export.rules': { email: 'sometimes' } }, projects: {} });
     const bad = await exportProject(all());
@@ -490,7 +528,7 @@ async function main() {
       assert.strictEqual(await runCli(['export', '--project', PROJECT, '--out', OUT], io, 'test'), 3);
       assert.match(err, /Nothing exported/);
       assert.ok(err.includes(path.join(STATE(), REVIEW_FILE)), err);
-      assert.match(err, /\n {2}email: \d+ values?\n/);
+      assert.match(err, /\n {2}email: \d+ values? \(you decide\)\n/);
       assert.strictEqual(await runCli(['export', '--project', PROJECT], io, 'test'), 2);
       assert.strictEqual(await runCli(['export', '--project', PROJECT, '--out', OUT, '--text', 'some'], io, 'test'), 2);
       assert.strictEqual(await runCli(['export', '--project', PROJECT, '--out', OUT, '--since', 'yesterday'], io, 'test'), 2);

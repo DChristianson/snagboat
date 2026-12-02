@@ -93,9 +93,9 @@ commands:
                       export one project's records from the store, through the privacy filter,
                       to a folder (README.md, manifest.json, schema/, events/, sessions, findings,
                       git/, plan/, links); --zip also writes <dir>.zip, the folder in one file.
-                      While values the filter found are undecided it writes nothing, writes a
-                      review file in the store, says where, and exits 3: decide each value there
-                      and run it again. Reads only the store: no git, bd or transcripts. --out
+                      Until you confirm every value the filter found it writes nothing, writes a
+                      review file in the store, says where, and exits 3: check each value there,
+                      set "confirmed" to true and run it again. Reads only the store: no git, bd or transcripts. --out
                       must be outside the project, or under its .snagboat/ folder. See
                       docs/cli.md#export
   migrate             copy every VS Code store into the per-user store (~/.snagboat/data);
@@ -127,9 +127,10 @@ options:
   --text <mode>       export: redacted (the default: text through the rules) or none (structure only)
   --rule <rule>=<action>
                       export: a filter rule's action for this run: review (decide each value),
-                      rewrite, keep or off (email=rewrite, sha=keep); repeatable, or comma-separated
-  --rewrite-all       export: every filter rule rewrites what it finds (values you decided to
-                      keep stay kept; a --rule still applies to its rule)
+                      rewrite or keep (what the review suggests for each) or off (email=rewrite,
+                      sha=keep); repeatable, or comma-separated
+  --rewrite-all       export: every filter rule rewrites what it finds, with no review (values
+                      you decided to keep stay kept; a --rule still applies to its rule)
   --no-filter         export: turn the privacy filter off; nothing is rewritten
   --zip               export: also write <dir>.zip (the export folder only)
   --match <path>      export: another path whose workspaces' records are the project's (a dev
