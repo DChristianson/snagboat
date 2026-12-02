@@ -109,6 +109,10 @@ run([
     assert.strictEqual(f.apply('abcdef'), 'ab[w1]def', 'an undecided value is never rewritten; nothing should be written while one is pending');
     assert.deepStrictEqual(f.counts(), { r: { rewritten: 0, kept: 0 }, w: { rewritten: 1, kept: 0 }, k: { rewritten: 0, kept: 1 } });
     assert.throws(() => f.scan('x'), /after settle/);
+    // Confirming: rewrite and keep only suggest, so every value waits until it's decided.
+    const c = filter([fixed('r', [[0, 1]], 'review'), fixed('w', [[2, 3]], 'rewrite'), fixed('k', [[4, 5]], 'keep')]);
+    c.scan('abcdef');
+    assert.deepStrictEqual(c.settle(() => undefined, { confirm: true }).map((p) => [p.rule, p.suggested, p.decision]), [['r', null, null], ['w', 'rewrite', null], ['k', 'keep', null]]);
     assert.throws(() => filter([]).apply('x'), /before settle/);
   }],
   ['placeholders are numbered over rewritten values only, in the order first met, consistently', () => {
@@ -201,6 +205,18 @@ run([
       review.items[0].decision = 'rewrite';
       (review.items[1] as { decision: unknown }).decision = 'sometimes';
       fs.writeFileSync(file, JSON.stringify(review));
+      const edits = new Map([[review.items[0].id, 'rewrite' as const], [review.items[1].id, null]]);
+      const un = foldReviewFile(dir, now);
+      assert.strictEqual(un.folded, 0, 'nothing moves until confirmed');
+      assert.deepStrictEqual(un.edits, edits, 'what was changed is carried');
+      assert.strictEqual(loadDecisions(dir).size, 1);
+      writeReviewFile(dir, PROJECT, pending, now, un.edits);
+      assert.strictEqual((JSON.parse(fs.readFileSync(file, 'utf8')) as ReviewFile).items[0].decision, 'rewrite');
+      fs.writeFileSync(file, JSON.stringify({ ...review, confirmed: 'true' }));
+      assert.strictEqual(foldReviewFile(dir, now).folded, 0, 'only true confirms');
+      fs.writeFileSync(file, '{ "items": [');
+      assert.throws(() => foldReviewFile(dir, now), /isn't valid JSON/);
+      fs.writeFileSync(file, JSON.stringify({ ...review, confirmed: true }));
       const folded = foldReviewFile(dir, now);
       assert.strictEqual(folded.folded, 1);
       assert.strictEqual(folded.problems.length, 1);
@@ -210,7 +226,7 @@ run([
       assert.strictEqual(d.get(decisionId('email', EMAIL)), 'keep', 'earlier decisions stay');
       removeReviewFile(dir);
       assert.ok(!fs.existsSync(file));
-      assert.deepStrictEqual(foldReviewFile(dir, now), { folded: 0, problems: [] });
+      assert.deepStrictEqual(foldReviewFile(dir, now), { folded: 0, problems: [], edits: new Map() });
     } finally {
       fs.rmSync(dir, { recursive: true, force: true });
     }

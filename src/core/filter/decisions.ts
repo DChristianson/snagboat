@@ -11,9 +11,11 @@ import type { Decision } from './types';
  *
  * - export-decisions.json: every decision, keyed by decisionId(rule, value), a hash, so the file
  *   never holds the values. A later run asks only about values not decided before.
- * - export-review.json: the values still to decide, with the values and snippets (so it's in
- *   the store, never in a project). The user sets each item's decision and runs again;
- *   foldReviewFile moves what they decided into the decisions.
+ * - export-review.json: every value still to confirm, with the values and snippets (so it's in
+ *   the store, never in a project), each decision pre-filled with its rule's suggestion. The user
+ *   changes what they disagree with, sets "confirmed" to true and runs again; only then does
+ *   foldReviewFile move the decisions over. Until then, what they changed is carried into the
+ *   next review file.
  */
 
 export const DECISIONS_FILE = 'export-decisions.json';
@@ -35,6 +37,8 @@ export interface ReviewFile {
   project: string;
   createdAt: string;
   help: string;
+  /** The user sets this to true: every item's decision is then theirs. */
+  confirmed: boolean;
   items: ReviewItem[];
 }
 
@@ -76,12 +80,19 @@ export function saveDecisions(dir: string, add: Array<{ id: string; rule: string
 }
 
 export const REVIEW_HELP =
-  'Set each item\'s "decision" to "rewrite" or "keep", then run the export again. Decisions are kept (by a hash of the rule and value, never the value), so later exports ask only about new values. To decide a whole rule instead, use --rule <rule>=rewrite (or keep), or "export.rules" in ~/.snagboat/config.json; --rewrite-all rewrites everything found.';
+  'Every value the filter found and you haven\'t confirmed. "decision" is pre-filled with the rule\'s suggestion; null means you decide. Change what you disagree with to "rewrite" or "keep", fill in the nulls, set "confirmed" to true and run the export again. Decisions are kept (by a hash of the rule and value, never the value), so later exports show only new values. To pre-fill a whole rule, use --rule <rule>=rewrite (or keep), or "export.rules" in ~/.snagboat/config.json; --rewrite-all skips this list and rewrites everything found.';
 
-/** Writes the review file for the pending items; returns its path. */
-export function writeReviewFile(dir: string, project: string, items: ReviewItem[], now: Date): string {
+/**
+ * Writes the review file for the pending items, the ones with no suggestion first; returns its
+ * path. A decision is what the user changed it to in the last, unconfirmed file (edits, from
+ * foldReviewFile), else the rule's suggestion.
+ */
+export function writeReviewFile(dir: string, project: string, items: ReviewItem[], now: Date, edits: ReadonlyMap<string, Decision | null> = new Map()): string {
   const file = path.join(dir, REVIEW_FILE);
-  writeJson(file, { version: 1, project, createdAt: now.toISOString(), help: REVIEW_HELP, items: items.map((i) => ({ ...i, decision: null })) } satisfies ReviewFile);
+  const filled = items.map((i) => ({ ...i, decision: edits.has(i.id) ? edits.get(i.id)! : i.suggested }));
+  // By suggestion, not decision, so an edit doesn't move its item.
+  const ordered = [null, 'rewrite', 'keep'].flatMap((s) => filled.filter((i) => i.suggested === s));
+  writeJson(file, { version: 1, project, createdAt: now.toISOString(), help: REVIEW_HELP, confirmed: false, items: ordered } satisfies ReviewFile);
   return file;
 }
 
@@ -90,33 +101,32 @@ export function reviewFilePath(dir: string): string {
 }
 
 /**
- * Moves the decisions made in dir's review file into its decisions file. Items still null stay
- * undecided; a decision that's neither "rewrite" nor "keep" is a problem, and ignored. The review
- * file itself is left for the caller to rewrite or remove.
+ * Moves the decisions in dir's review file, once confirmed, into its decisions file. Items still
+ * null stay undecided; a decision that's neither "rewrite" nor "keep" is a problem, and ignored.
+ * Unconfirmed, nothing moves, and `edits` has what the user changed from the suggestions, for the
+ * next writeReviewFile. The review file itself is left for the caller to rewrite or remove. Throws
+ * when it isn't valid JSON, so a slip while editing doesn't lose the rest.
  */
-export function foldReviewFile(dir: string, now: Date): { folded: number; problems: string[] } {
+export function foldReviewFile(dir: string, now: Date): { folded: number; problems: string[]; edits: Map<string, Decision | null> } {
   const file = path.join(dir, REVIEW_FILE);
-  let raw: Partial<ReviewFile> | undefined;
-  try {
-    raw = readJson(file) as Partial<ReviewFile> | undefined;
-  } catch (err) {
-    return { folded: 0, problems: [err instanceof Error ? err.message : String(err)] };
-  }
-  if (!raw) return { folded: 0, problems: [] };
+  const edits = new Map<string, Decision | null>();
+  const raw = readJson(file) as Partial<ReviewFile> | undefined;
+  if (!raw) return { folded: 0, problems: [], edits };
   const problems: string[] = [];
+  const confirmed = (raw.confirmed as unknown) === true;
+  if (raw.confirmed !== undefined && typeof raw.confirmed !== 'boolean') problems.push(`${file}: "confirmed" is ${JSON.stringify(raw.confirmed)}; it takes true or false`);
   const add: Array<{ id: string; rule: string; decision: Decision }> = [];
   for (const item of Array.isArray(raw.items) ? raw.items : []) {
     if (!item || typeof item.id !== 'string' || typeof item.rule !== 'string') continue;
-    const d: unknown = item.decision;
-    if (d === null || d === undefined) continue;
-    if (!isDecision(d)) {
-      problems.push(`${file}: a ${item.rule} item's decision is ${JSON.stringify(d)}; it takes "rewrite" or "keep"`);
-      continue;
-    }
-    add.push({ id: item.id, rule: item.rule, decision: d });
+    const d: unknown = item.decision ?? null;
+    const valid = isDecision(d) ? d : null;
+    if (d !== null && valid === null) problems.push(`${file}: a ${item.rule} item's decision is ${JSON.stringify(d)}; it takes "rewrite" or "keep"`);
+    if (confirmed && valid !== null) add.push({ id: item.id, rule: item.rule, decision: valid });
+    // Carried over: what isn't the suggestion, so a new suggestion (--rule) still fills the rest.
+    else if (d !== (item.suggested ?? null)) edits.set(item.id, valid);
   }
   saveDecisions(dir, add, now);
-  return { folded: add.length, problems };
+  return { folded: add.length, problems, edits };
 }
 
 export function removeReviewFile(dir: string): void {

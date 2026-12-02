@@ -37,7 +37,9 @@ export interface ReviewItem {
   snippets: string[];
   /** What it becomes when rewritten: '[email-N]'. */
   becomes: string;
-  /** What will happen to it; null until decided (a rule set to review). */
+  /** What its rule's action suggests; null when the rule is set to review: you decide. */
+  suggested: Decision | null;
+  /** What will happen to it; null until decided. */
   decision: Decision | null;
 }
 
@@ -107,15 +109,15 @@ export class Filter {
   }
 
   /**
-   * Decides every value: a decision `decided` gives (by item id) wins; else the rule's action
-   * (rewrite, keep); else (review) it's pending. Numbers the rewritten values. Returns the
-   * values still to be decided: while there are any, nothing should be written.
+   * Decides every value: a decision `decided` gives (by item id) wins; else, with `confirm`,
+   * it's pending, its rule's action only a suggestion; else the rule's action (rewrite, keep)
+   * decides, and review is pending. Numbers the rewritten values. Returns the values still to be
+   * decided: while there are any, nothing should be written.
    */
-  settle(decided: (id: string) => Decision | undefined = () => undefined): ReviewItem[] {
+  settle(decided: (id: string) => Decision | undefined = () => undefined, opts: { confirm?: boolean } = {}): ReviewItem[] {
     const pending: ReviewItem[] = [];
     for (const item of [...this.items.values()].sort((a, b) => a.order - b.order)) {
-      const action = this.action(item.ruleObj);
-      const d = decided(item.id) ?? (action === 'rewrite' ? 'rewrite' : action === 'keep' ? 'keep' : undefined);
+      const d = decided(item.id) ?? (opts.confirm ? undefined : (item.suggested ?? undefined));
       item.decision = d ?? null;
       if (d === undefined) pending.push(publicItem(item));
       else if (d === 'rewrite') this.number(item);
@@ -194,6 +196,7 @@ export class Filter {
     const k = key(n);
     let item = this.items.get(k);
     if (!item) {
+      const action = this.action(n.rule);
       item = {
         id: decisionId(n.rule.id, n.value),
         rule: n.rule.id,
@@ -202,6 +205,7 @@ export class Filter {
         count: 0,
         snippets: [],
         becomes: n.rule.becomes.replace(/`/g, ''),
+        suggested: action === 'rewrite' || action === 'keep' ? action : null,
         decision: null,
         ruleObj: n.rule,
         order: this.items.size,
@@ -230,7 +234,7 @@ export class Filter {
 const key = (n: Node) => `${n.rule.id}\0${n.value}`;
 
 function publicItem(i: Item): ReviewItem {
-  return { id: i.id, rule: i.rule, category: i.category, value: i.value, count: i.count, snippets: [...i.snippets], becomes: i.becomes, decision: i.decision };
+  return { id: i.id, rule: i.rule, category: i.category, value: i.value, count: i.count, snippets: [...i.snippets], becomes: i.becomes, suggested: i.suggested, decision: i.decision };
 }
 
 /** The match with up to CONTEXT characters each side, whitespace collapsed. */

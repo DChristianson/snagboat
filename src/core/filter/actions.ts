@@ -8,6 +8,7 @@ import { Action, ACTIONS, Rule } from './types';
  *   3. the command line: --rewrite-all (every rule rewrite), then --rule id=action for its rule;
  *      --no-filter (every rule off) takes neither;
  *   4. a decision on one value, which the engine applies (Filter.settle).
+ * In a reviewed run the action is only a suggestion: each value waits to be confirmed.
  */
 
 export interface ActionOptions {
