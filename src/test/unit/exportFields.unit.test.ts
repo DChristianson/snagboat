@@ -114,19 +114,54 @@ run([
     assert.strictEqual(out.links[0].to.id, two);
     assert.ok(out.links[0].evidence[0].refs.includes(two));
   }],
-  ['ids: one with a path is filtered the same wherever it appears; checkout, link, bead and transition ids kept; superseded links dropped', () => {
+  ['ids: one with a path is filtered the same wherever it appears; bead and bd transition ids kept; superseded links dropped', () => {
     const out = rewriteAll(fixture());
     const id = out.events[1].eventId;
     assert.strictEqual(id, 'claude-code:~/.claude/projects/s.jsonl:123');
     assert.deepStrictEqual(out.events[3].outcome!.refs, [id]);
     assert.ok(out.findings[0].eventRefs.includes(id));
     assert.ok(out.links[0].evidence[0].refs.includes(id));
-    assert.strictEqual(out.checkouts[0].id, 'checkout-0123456789abcdef');
-    assert.ok(out.links[0].evidence[0].refs.includes('checkout-0123456789abcdef') && out.links[0].evidence[0].refs.includes('acme-1'));
-    assert.deepStrictEqual(out.links.map((l) => l.id), ['link-00112233aabbccdd', 'link-99887766aabbccdd']);
+    assert.ok(out.links[0].evidence[0].refs.includes('acme-1'));
+    assert.strictEqual(out.transitions[0].id, 'ev-1');
+    assert.strictEqual(out.findings[0].id, 'finding-0011223344556677', 'a finding id hashes only what the record already shows');
+    assert.strictEqual(out.links.length, 2);
     assert.ok(!('supersededBy' in out.links[0]));
     assert.strictEqual(out.links[1].to.id, out.branches[0].id, 'a branch link joins its branch');
     assert.strictEqual(out.branches[0].id, '[person-1]/fix@2026-11-20T08:00:00.000Z');
+  }],
+  ['ids the store hashes are numbered, the same wherever they appear (snagboat-93b.13)', () => {
+    const input = fixture();
+    const MD = 'md-0123456789ab';
+    const MD2 = 'md-ba9876543210';
+    const MDT = 'md-t-0123456789abcdef';
+    const NAME_ID = 'claude-code:session-name:sess-1:fedcba9876543210';
+    input.plan!.push(
+      { record: 'item', version: 1, id: MD, kind: 'task', title: 'Ship it', status: 'open', labels: [], created: '2026-11-19T10:00:00Z', updated: '2026-11-19T10:00:00Z', source: 'markdown', confidence: 'inferred', parent: MD2, blockedBy: [MD2] },
+      { record: 'transition', version: 1, id: MDT, item: MD, at: '2026-11-20T10:00:00Z', type: 'created', actor: 'claude-code', confidence: 'inferred' },
+    );
+    input.events!.push(ev({ eventId: NAME_ID, kind: 'session_name', sessionName: 'Fix', refs: { planItems: [MD] } }));
+    input.sessions![0].planItems.push({ id: MD, how: 'mentioned', confidence: 'inferred' });
+    input.links!.push({ record: 'link', version: 1, id: 'link-aaaabbbbccccdddd', from: { type: 'session', id: 'sess-1' }, to: { type: 'plan-item', id: MD }, kind: 'worked-on', confidence: 'inferred', evidence: [{ rule: 'r', refs: [MDT, NAME_ID] }] });
+    const out = rewriteAll(input);
+
+    const all = JSON.stringify(out);
+    for (const hashed of ['0123456789abcdef', '00112233aabbccdd', '99887766aabbccdd', 'aaaabbbbccccdddd', '0123456789ab', 'ba9876543210', 'fedcba9876543210']) {
+      assert.ok(!all.includes(hashed), `${hashed} isn't exported`);
+    }
+    assert.strictEqual(out.checkouts[0].id, 'checkout-1');
+    assert.ok(out.links[0].evidence[0].refs.includes('checkout-1'), 'evidence names the checkout by its number');
+    assert.deepStrictEqual(out.links.map((l) => l.id), ['link-1', 'link-2', 'link-3']);
+    const md = out.planItems[1];
+    assert.strictEqual(md.id, 'md-1');
+    assert.strictEqual(md.parent, 'md-2');
+    assert.deepStrictEqual(md.blockedBy, ['md-2']);
+    assert.strictEqual(out.transitions[1].id, 'md-t-1');
+    assert.strictEqual(out.transitions[1].item, 'md-1');
+    assert.deepStrictEqual(out.events[4].refs!.planItems, ['md-1']);
+    assert.strictEqual(out.events[4].eventId, 'claude-code:session-name:sess-1:1');
+    assert.strictEqual(out.sessions[0].planItems[1].id, 'md-1');
+    assert.strictEqual(out.links[2].to.id, 'md-1');
+    assert.deepStrictEqual(out.links[2].evidence[0].refs, ['md-t-1', 'claude-code:session-name:sess-1:1']);
   }],
   ['--text none keeps structure only', () => {
     const out = rewriteAll(fixture(), 'none');

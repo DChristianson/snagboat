@@ -69,10 +69,48 @@ function pickNumbers<T extends object, K extends keyof T>(o: T, keys: K[]): Part
   return out;
 }
 
+/**
+ * The ids the store makes by hashing what they name, without a key: checkouts (worktree path,
+ * time, commit), links (both ends), markdown plan items (file, headings, task text), markdown
+ * transitions (item, time, type) and session-name events (the name). The hash format is public
+ * and the other inputs are in the same record, so exporting one lets a reader confirm a guess at
+ * a value the filter rewrote. The export numbers them instead, by first appearance; Factory Clock
+ * doesn't join exports, so an id need only be the same within one.
+ */
+const HASHED_IDS: Array<[RegExp, (n: number, m: RegExpExecArray) => string]> = [
+  [/^checkout-[0-9a-f]{16}$/, (n) => `checkout-${n}`],
+  [/^link-[0-9a-f]{16}$/, (n) => `link-${n}`],
+  [/^md-t-[0-9a-f]{16}$/, (n) => `md-t-${n}`],
+  [/^md-[0-9a-f]{12}$/, (n) => `md-${n}`],
+  [/^(.+:session-name:.+):[0-9a-f]{16}$/, (n, m) => `${m[1]}:${n}`],
+];
+
+/** A numberer for HASHED_IDS: the same hashed id gets the same number; any other id is as it was. */
+export function idNumberer(): (id: string) => string {
+  const seen = new Map<string, string>();
+  const counts = new Map<number, number>();
+  return (id: string): string => {
+    const known = seen.get(id);
+    if (known !== undefined) return known;
+    for (let i = 0; i < HASHED_IDS.length; i++) {
+      const m = HASHED_IDS[i][0].exec(id);
+      if (!m) continue;
+      const n = (counts.get(i) ?? 0) + 1;
+      counts.set(i, n);
+      const out = HASHED_IDS[i][1](n, m);
+      seen.set(id, out);
+      return out;
+    }
+    return id;
+  };
+}
+
 /** Builds the export's records from the input, every string the filter sees going through f. */
 export function exportRecords(input: ExportInput, f: (text: string) => string, opts: ExportFieldOptions = {}): ExportRecords {
   const none = opts.text === 'none';
   const agents = opts.agentNames ?? [];
+  /** A record id the store hashed, numbered (HASHED_IDS); every other id as it is. */
+  const hid = idNumberer();
 
   /** A person field: an agent keeps its name (without an email); a person goes through f. */
   const who = (raw: string): string => {
@@ -89,9 +127,10 @@ export function exportRecords(input: ExportInput, f: (text: string) => string, o
    * Any record id a link, finding or outcome refers to, by its shape, so the same id comes out
    * the same wherever it appears: SHAs and ids that embed text (event ids with a path or a SHA in
    * them: claude-code:<file>:<offset>, outcome:milestone:<sha>) through f; branch ids by name;
-   * session, turn, bead, transition, checkout, link and finding ids kept.
+   * hashed ids numbered (hid); session, turn, bead, bd transition and finding ids kept.
    */
-  const ref = (id: string): string => {
+  const ref = (raw: string): string => {
+    const id = hid(raw);
     if (/^[0-9a-f]{7,40}$/.test(id) || /[:/\\]/.test(id)) {
       if (/@\d{4}-\d\d-\d\dT/.test(id) && !/[/\\]/.test(id.slice(id.lastIndexOf('@')))) return branchId(id);
       return f(id);
@@ -100,7 +139,7 @@ export function exportRecords(input: ExportInput, f: (text: string) => string, o
     return id;
   };
   // A transition's id is bd's audit event id, whatever shape that has: by ref(), as evidence names it.
-  const linkEnd = (e: LinkEnd): LinkEnd => ({ type: e.type, id: e.type === 'commit' ? f(e.id) : e.type === 'branch' ? branchId(e.id) : e.type === 'transition' ? ref(e.id) : e.id });
+  const linkEnd = (e: LinkEnd): LinkEnd => ({ type: e.type, id: e.type === 'commit' ? f(e.id) : e.type === 'branch' ? branchId(e.id) : e.type === 'transition' ? ref(e.id) : hid(e.id) });
   /** Where something ran: a working tree's path through f; '.' and placeholders as they are. */
   const where = (raw: string) => (raw === '.' || /^\[(?:worktree|match)-\d+\]$/.test(raw) ? raw : f(raw));
 
@@ -143,14 +182,14 @@ export function exportRecords(input: ExportInput, f: (text: string) => string, o
     out.branches.push(o);
   }
   for (const c of (input.git ?? []).filter((r): r is CheckoutRecord => r.record === 'checkout')) {
-    out.checkouts.push({ record: 'checkout', version: 1, id: c.id, at: utc(c.at), from: f(c.from), to: f(c.to), commit: f(c.commit), where: where(c.where) });
+    out.checkouts.push({ record: 'checkout', version: 1, id: hid(c.id), at: utc(c.at), from: f(c.from), to: f(c.to), commit: f(c.commit), where: where(c.where) });
   }
 
   for (const p of (input.plan ?? []).filter((r): r is PlanItemRecord => r.record === 'item')) {
     const o: PlanItemRecord = {
       record: 'item',
       version: 1,
-      id: p.id,
+      id: hid(p.id),
       kind: p.kind,
       title: none ? '' : f(p.title),
       status: p.status,
@@ -161,8 +200,8 @@ export function exportRecords(input: ExportInput, f: (text: string) => string, o
       confidence: p.confidence,
     };
     if (p.priority !== undefined) o.priority = p.priority;
-    if (p.parent !== undefined) o.parent = p.parent;
-    if (p.blockedBy) o.blockedBy = [...p.blockedBy];
+    if (p.parent !== undefined) o.parent = hid(p.parent);
+    if (p.blockedBy) o.blockedBy = p.blockedBy.map(hid);
     if (p.started !== undefined) o.started = utc(p.started);
     if (p.closed !== undefined) o.closed = utc(p.closed);
     if (p.closeReason !== undefined && !none) o.closeReason = f(p.closeReason);
@@ -184,14 +223,14 @@ export function exportRecords(input: ExportInput, f: (text: string) => string, o
     out.planItems.push(o);
   }
   for (const t of (input.plan ?? []).filter((r): r is TransitionRecord => r.record === 'transition')) {
-    const o: TransitionRecord = { record: 'transition', version: 1, id: ref(t.id), item: t.item, at: utc(t.at), type: t.type, actor: who(t.actor), confidence: t.confidence };
+    const o: TransitionRecord = { record: 'transition', version: 1, id: ref(t.id), item: hid(t.item), at: utc(t.at), type: t.type, actor: who(t.actor), confidence: t.confidence };
     if (t.from !== undefined) o.from = f(t.from);
     if (t.to !== undefined) o.to = f(t.to);
     if (t.fields) o.fields = [...t.fields];
     out.transitions.push(o);
   }
 
-  for (const e of input.events ?? []) out.events.push(exportEvent(e, f, ref, none));
+  for (const e of input.events ?? []) out.events.push(exportEvent(e, f, ref, hid, none));
 
   for (const s of input.sessions ?? []) {
     const o: SessionRecord = {
@@ -210,7 +249,7 @@ export function exportRecords(input: ExportInput, f: (text: string) => string, o
       where: where(s.where),
       branches: s.branches.map(f),
       commits: s.commits.map((c) => ({ sha: f(c.sha), confidence: c.confidence })),
-      planItems: s.planItems.map((p) => ({ id: p.id, how: p.how, confidence: p.confidence })),
+      planItems: s.planItems.map((p) => ({ id: hid(p.id), how: p.how, confidence: p.confidence })),
     };
     if (s.name !== undefined && !none) o.name = f(s.name);
     out.sessions.push(o);
@@ -221,7 +260,7 @@ export function exportRecords(input: ExportInput, f: (text: string) => string, o
     const o: LinkRecord = {
       record: 'link',
       version: 1,
-      id: l.id,
+      id: hid(l.id),
       from: linkEnd(l.from),
       to: linkEnd(l.to),
       kind: l.kind,
@@ -254,7 +293,7 @@ export function exportRecords(input: ExportInput, f: (text: string) => string, o
   return out;
 }
 
-function exportEvent(e: NormalizedEvent, f: (text: string) => string, ref: (id: string) => string, none: boolean): ExportedEvent {
+function exportEvent(e: NormalizedEvent, f: (text: string) => string, ref: (id: string) => string, hid: (id: string) => string, none: boolean): ExportedEvent {
   const out: ExportedEvent = { eventId: ref(e.eventId), sessionId: e.sessionId, agent: e.agent, ts: utc(e.ts), kind: e.kind, status: e.status };
   // A file tool's target is a path, structure even with --text none; a command's isn't.
   const fileTarget = e.kind === 'edit' || e.toolCategory === 'file-read' || e.toolCategory === 'file-edit';
@@ -305,7 +344,7 @@ function exportEvent(e: NormalizedEvent, f: (text: string) => string, ref: (id: 
     const r: NonNullable<ExportedEvent['refs']> = {};
     if (e.refs.commit !== undefined) r.commit = f(e.refs.commit);
     if (e.refs.branch !== undefined) r.branch = f(e.refs.branch);
-    if (e.refs.planItems) r.planItems = [...e.refs.planItems];
+    if (e.refs.planItems) r.planItems = e.refs.planItems.map(hid);
     out.refs = r;
   }
   if (e.textTruncated && !none) out.textTruncated = true;

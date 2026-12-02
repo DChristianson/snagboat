@@ -158,7 +158,11 @@ Dropped with the rebuild:
 - the final check, which was a second detector to keep in step with the first;
 - `--allow`, `--allow-rule` and `--fail-on-flags`, which decisions replace, and the `<out>.review/` folder;
 - rewriting other absolute paths (`/tmp/...`) and the user and host names as words, flagging stack traces from other projects, `@mentions` of people the records don't name, and parts of names;
-- re-keying ids hashed from SHAs or paths: checkout and link ids keep their hashes, and paths inside event ids are filtered like any text.
+- the store's hashed ids: paths inside event ids are filtered like any text.
+
+### Hashed ids are numbered
+
+The store makes some ids by hashing what they name, without a key: checkouts (worktree path, time, commit), links (both ends, such as a branch name), markdown plan items (file, headings, task text), markdown transitions, and session-name events (the name). Exported as they are, one would let a reader confirm a guess at a value the filter rewrote: the hash's format is in Snagboat's public source, and the other inputs are in the same record. So the export numbers them in the order it meets them (`checkout-1`, `link-1`, `md-1`, `md-t-1`, `<agent>:session-name:<session>:1`), the same number wherever an id appears in one export. Ids aren't the same from one export to the next; Factory Clock doesn't join exports (`snagboat-93b.13`). Bead ids, bd's transition ids and finding ids are kept: they hash nothing the filter rewrites.
 
 ### What's preserved
 
