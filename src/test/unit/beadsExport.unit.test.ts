@@ -240,6 +240,33 @@ test('beads-export.sh: quiet without bd or .beads, one copy per folder, never th
   assert.deepStrictEqual(fs.readdirSync(target), []);
 });
 
+test('beads-export.sh: one copy even when mkdir says it made a folder another copy made', () => {
+  if (posixOnly) return;
+  // uutils mkdir (Ubuntu 26.04) can: it looks, then makes the folder, and takes "it exists" as success if it lost the race.
+  const root = tmp();
+  const folder = path.join(root, 'proj');
+  fs.mkdirSync(path.join(folder, '.beads'), { recursive: true });
+  const bd = fakeBd(root);
+  fs.writeFileSync(bd.issues, issue('p-1', '2026-11-01T00:00:00Z') + '\n');
+  fs.writeFileSync(path.join(bd.bin, 'mkdir'), '#!/bin/sh\nexec /bin/mkdir -p "$@"\n', { mode: 0o755 });
+  const lock = path.join(beadsExportDir(folder), 'export.lock');
+  fs.mkdirSync(lock, { recursive: true });
+  const holder = spawn('sh', ['-c', 'sleep 10; :', 'beads-export.sh'], { stdio: 'ignore' });
+  try {
+    fs.writeFileSync(path.join(lock, 'pid'), `${holder.pid}\n`);
+    runScript(folder, bd.bin);
+    assert.strictEqual(fs.readFileSync(path.join(lock, 'pid'), 'utf8').trim(), String(holder.pid), 'the lock stays with the copy that has it');
+    assert.ok(!fs.existsSync(path.join(beadsExportDir(folder), 'issues.jsonl')), 'the other copy exports nothing');
+  } finally {
+    holder.kill();
+  }
+  // A stale lock is still taken over, and let go.
+  fs.writeFileSync(path.join(lock, 'pid'), '999999\n');
+  runScript(folder, bd.bin);
+  assert.ok(fs.existsSync(path.join(beadsExportDir(folder), 'issues.jsonl')));
+  assert.ok(!fs.existsSync(lock));
+});
+
 test('beads-export.sh start returns at once and leaves one copy running', () => {
   if (posixOnly) return;
   const root = tmp();

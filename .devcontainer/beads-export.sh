@@ -92,9 +92,14 @@ is_exporter() {
   tr '\000' ' ' < "/proc/$1/cmdline" | grep -q beads-export
 }
 
+# Writes our pid into the lock, only if no copy's is there. This, not mkdir, decides who has the
+# lock: set -C makes the shell create the file exclusively, while uutils mkdir (Ubuntu 26.04)
+# can succeed in two copies at once.
+claim() { (set -C; echo $$ > "$lock/pid") 2>/dev/null; }
+
 # One copy per folder: a lock folder holding the owner's pid.
 take_lock() {
-  if mkdir "$lock" 2>/dev/null; then echo $$ > "$lock/pid"; return 0; fi
+  if mkdir "$lock" 2>/dev/null; then claim && return 0; fi
   old=$(cat "$lock/pid" 2>/dev/null)
   if [ -z "$old" ]; then sleep 1; old=$(cat "$lock/pid" 2>/dev/null); fi
   # Still no pid: another copy made the lock and hasn't written it yet (a slow start), unless
@@ -103,7 +108,7 @@ take_lock() {
   if [ -n "$old" ] && [ "$old" != $$ ] && kill -0 "$old" 2>/dev/null && is_exporter "$old"; then return 1; fi
   rm -rf "$lock"
   mkdir "$lock" 2>/dev/null || return 1
-  echo $$ > "$lock/pid"
+  claim
 }
 
 own_lock() { [ "$(cat "$lock/pid" 2>/dev/null)" = $$ ]; }
