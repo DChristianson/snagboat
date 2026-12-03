@@ -21,7 +21,7 @@ export interface AdvisorDeps {
    * either counts in both.
    */
   approvals: { get(): Record<string, string>; set(approvals: Record<string, string>): void };
-  audit: AuditLog;
+  audit: Pick<AuditLog, 'append'>;
   output: vscode.OutputChannel;
   /** A stored session (optionally one turn) as digest input; undefined if it's gone. */
   digestInput(sessionId: string, turnId?: string): Promise<DigestInput | undefined>;

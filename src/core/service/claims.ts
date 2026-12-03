@@ -10,13 +10,12 @@ import { isProcessAlive } from '../processes';
  * claimed workspace instead (eventSpool.ts) and ingests them once the claim is
  * gone. A claim whose process has exited counts as gone.
  *
- * A VS Code window is a client of the core (3c-3c) and doesn't write the
- * folder, so it claims it only briefly, with `hold`, while a command rewrites
- * days (backfill, relabel, removing captured text, clearing the log). The core
- * spools everything meanwhile: a holding window reads no transcripts, so
- * nothing it would record is dropped. A claim without `hold` is one an earlier
- * Snagboat's window made while writing the folder itself, collecting its own
- * project's hooks.
+ * Nothing claims a folder now: the core makes every write, rewrites of days
+ * included (maintenance.ts). It still honors claims, since a window of an
+ * earlier Snagboat may run beside a newer core. One with `hold` is a client
+ * window rewriting days; it reads no transcripts, so nothing the core spools
+ * meanwhile is dropped. One without is an older window writing the folder
+ * itself, collecting its own project's hooks.
  */
 
 export const CLAIM_FILE = 'writer.json';

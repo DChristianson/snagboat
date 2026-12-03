@@ -184,6 +184,19 @@ export class FindingsService {
     void this.publish(watch);
   }
 
+  /**
+   * The workspace's stored days were rewritten: its recent events are read again. Called inside the
+   * writer's queue (StoreWriter.onRewritten), so nothing is written between the read and the swap.
+   */
+  async rewritten(workspace: string): Promise<void> {
+    const watch = this.watches.get(workspace);
+    if (!watch) return;
+    const events = await this.recentEvents(workspace);
+    watch.store.reset();
+    for (const e of events) watch.store.ingest(e);
+    void this.publish(watch);
+  }
+
   /** Re-evaluates every watched workspace (the core's timer); lets go of ones a day quiet that nothing follows. */
   tick(): void {
     const now = this.nowMs();
@@ -265,14 +278,9 @@ export class FindingsService {
   private async seed(workspace: string): Promise<Watch> {
     await this.load();
     const store = new EventStore({ windowMs: EVENT_STORE_WINDOW_MS, maxEvents: EVENT_STORE_MAX_EVENTS });
-    const log = new EventLog(workspaceStoreDir(this.opts.home, workspace));
-    const since = new Date((this.opts.now ?? Date.now)() - EVENT_STORE_WINDOW_MS - 86_400_000).toISOString().slice(0, 10);
-    for (const day of await log.listDays()) {
-      if (day < since) continue;
-      for (const e of await log.readDay(day)) {
-        store.ingest(e);
-        this.contextLimits.observe(e);
-      }
+    for (const e of await this.recentEvents(workspace)) {
+      store.ingest(e);
+      this.contextLimits.observe(e);
     }
     const watch = { workspace, store, problems: [], followers: 0, queue: Promise.resolve(), heuristicIds: new Set<string>(), lastActivity: this.nowMs(), shown: new Map(), warned: new Set(), versions: new Map() } as unknown as Watch;
     watch.book = new ResponseBook(
@@ -284,6 +292,14 @@ export class FindingsService {
       () => this.now()
     );
     return watch;
+  }
+
+  private async recentEvents(workspace: string): Promise<NormalizedEvent[]> {
+    const log = new EventLog(workspaceStoreDir(this.opts.home, workspace));
+    const since = new Date(this.nowMs() - EVENT_STORE_WINDOW_MS - 86_400_000).toISOString().slice(0, 10);
+    const out: NormalizedEvent[] = [];
+    for (const day of await log.listDays()) if (day >= since) out.push(...(await log.readDay(day)));
+    return out;
   }
 
   /**

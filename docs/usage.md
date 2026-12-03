@@ -113,7 +113,7 @@ Data lives in `~/.snagboat/data`, one folder per workspace, and VS Code starts S
 
 - The core records Claude Code and Copilot CLI sessions in **every project on this machine**, open in VS Code or not, and applies retention. `"collect": false` for a project, `"collect.unopened": false`, or `snagboat serve --no-collect` limits it ([settings](settings.md#outside-vs-code-snagboatconfigjson-and-snagboatjson)).
 - Each window shows its own workspace, from the core, and sends it what only the window sees: your edits, and Copilot's OpenTelemetry export. Two windows on one workspace show the same data.
-- Backfill, **Relabel Shell Calls**, **Remove Captured Text** and **Clear Event Log** pause the core's writes to the workspace while they run.
+- Backfill, **Relabel Shell Calls**, **Remove Captured Text** and **Clear Event Log** are done by the core, so they need it running; every window on the workspace then shows the result. The CLI has them too ([command line](cli.md#changing-whats-stored)).
 - The core works out each workspace's findings, with that workspace's rules and thresholds, so every window on it shows the same ones; notifications and the advisor work as before. `snagboat findings` prints them from a terminal.
 - If the core can't start (or an older one is running), the window says so, shows what's already recorded, and keeps trying; nothing new is recorded until a core runs, apart from your edits and Copilot's telemetry, which wait in a spool for it. `snagboat core stop` stops it; open windows then wait until something starts it again, and the status bar says so.
 

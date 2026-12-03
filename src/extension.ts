@@ -22,16 +22,14 @@ import { buildDigest, digestForReading } from './advisor/digest';
 import { sessionDigestInput } from './advisor/source';
 import { Advisor, APPROVED_KEY, Capability } from './vscode/advisor';
 import { CAPABILITY_LABELS } from './advisor/advisors';
-import { AuditLog } from './advisor/audit';
 import { headlineLine, headlineMessages } from './advisor/summarizeSession';
 import { Headliner, HeadlineEntry } from './advisor/headlines';
 import { positiveNumberOr } from './heuristics/settings';
 import { AdvisorLimit, Nudge, Nudger, NudgeSettings, NotifyLevel } from './nudges/nudger';
-import { ResponseLog } from './heuristics/responses';
 import * as fs from 'fs';
-import { captureLimitsFrom, hasCapturedText, withoutCapturedText } from './core/excerpt';
+import { captureLimitsFrom } from './core/excerpt';
 import { ContextLimits, ModelContextMarks } from './core/contextLimits';
-import { AggregateStore, RetentionPolicy, oldestKeptDay } from './core/retention';
+import { AggregateStore, RetentionPolicy } from './core/retention';
 import { HealthRegistry } from './core/health';
 import { makeAdapterContext } from './core/adapterContext';
 import { AgentAdapter, CaptureLimits, NormalizedEvent } from '@snagboat/schema';
@@ -196,9 +194,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<Snagbo
     ruleStoreError = `saved rules couldn't be read and are off until the file is fixed: ${err instanceof Error ? err.message : String(err)}`;
   }
 
-  // How you responded to findings (acknowledge, mute, or let them pass), in this workspace's folder: Clear Event Log clears it.
-  const responseLog = new ResponseLog(storageDir);
-  void responseLog.prune(retentionPolicy().rawDays, new Date().toISOString()).catch(() => undefined);
   // The core keeps how you meet findings (episodes, the log, outcomes, mutes) for every front door; this window mirrors it.
   const findings = new FindingsRegistry([]);
   /** Useful, Acknowledge, Mute or Unmute from this window: shown at once, and sent to the core. */
@@ -356,8 +351,6 @@ export async function activate(context: vscode.ExtensionContext): Promise<Snagbo
     await eventLog.flush();
     return sessionDigestInput(summary, eventLog, new FindingReplay(heuristics, heuristicSettings, contextLimitFor), { roots: roots(), contextLimit: contextLimitFor, sessionName: summary.name, ...(turnId ? { turnId } : {}) });
   };
-  const audit = new AuditLog(storage.sharedDir);
-  void audit.prune(retentionPolicy().rawDays, new Date().toISOString()).catch(() => undefined);
   // Payload approvals are shared with the core's advisor UI; this machine's from an earlier Snagboat join them once.
   if (!context.globalState.get<boolean>(APPROVALS_MOVED_KEY)) {
     try {
@@ -367,7 +360,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Snagbo
       outputChannel.appendLine(`Advisor: couldn't share payload approvals: ${err instanceof Error ? err.message : String(err)}`);
     }
   }
-  const advisor = new Advisor({ secrets: context.secrets, approvals: { get: () => readApprovals(snagboatHome()), set: (a: Record<string, string>) => writeApprovals(snagboatHome(), a) }, audit, output: outputChannel, digestInput });
+  const advisor = new Advisor({ secrets: context.secrets, approvals: { get: () => readApprovals(snagboatHome()), set: (a: Record<string, string>) => writeApprovals(snagboatHome(), a) }, audit: { append: (entry) => core.audit(entry) }, output: outputChannel, digestInput });
 
   /** Where the advisor UI lands after its one-time code: a session, a view, or an advisor's page. */
   const advisorUiThen = (target: { sessionId?: string; view?: 'sessions'; advisor?: string }): string =>
@@ -500,15 +493,19 @@ export async function activate(context: vscode.ExtensionContext): Promise<Snagbo
   findings.onChange(refresh);
 
   const bus = new EventBus();
-  // Rewrites of this workspace's days (backfill, relabel, removing captured text, clearing the log) and reloads after the
-  // core's retention share one queue, so they never interleave. Each rewrite runs with the folder held, so the core
-  // writes nothing there meanwhile.
+  // Reloads of this workspace's days from disk share one queue, so they never interleave. The core does every rewrite
+  // (backfill, relabel, removing captured text, clearing the log, retention).
   let storageQueue: Promise<void> = Promise.resolve();
-  const holding = (op: () => Promise<void>) => () => core.hold(storageDir, op);
-  const runStorageOp = (op: () => Promise<void>): Promise<void> => {
-    const run = storageQueue.then(holding(op));
-    storageQueue = run.catch(() => undefined);
-    return run;
+  let reloadWaiting: Promise<void> | undefined;
+  /** Reloads once what's queued is done; a reload already waiting to start serves every caller. */
+  const reload = (): Promise<void> => {
+    reloadWaiting ??= storageQueue = storageQueue
+      .then(() => {
+        reloadWaiting = undefined;
+        return reloadFromLog();
+      })
+      .catch((err) => console.error('snagboat: reloading the log failed', err));
+    return reloadWaiting;
   };
 
   // While the log is reloaded from disk (after a backfill), live events wait
@@ -534,7 +531,11 @@ export async function activate(context: vscode.ExtensionContext): Promise<Snagbo
         contextLimits.observe(event);
       }
       await eventStore.rehydrateFrom(logged);
-      if (openSession) await sessions.open(openSession);
+      // Reopened, unless it's gone (the log was cleared).
+      if (openSession) {
+        sessions.close();
+        await sessions.open(openSession);
+      }
     } finally {
       const held = heldEvents;
       heldEvents = undefined;
@@ -767,17 +768,9 @@ export async function activate(context: vscode.ExtensionContext): Promise<Snagbo
 
   context.subscriptions.push(
     vscode.commands.registerCommand('snagboat.backfill', () =>
-      runBackfill({
-        eventLog,
-        runStorageOp,
-        reloadFromLog,
-        oldestRawDay: () => oldestKeptDay(todayKey(), retentionPolicy().rawDays),
-        captureContent: captureContentEnabled,
-        captureLimits: captureLimitsSetting,
-        output: outputChannel,
-      })
+      runBackfill({ core, reload, output: outputChannel })
     ),
-    vscode.commands.registerCommand('snagboat.relabelShellCalls', () => runRelabel({ eventLog, runStorageOp, reloadFromLog })),
+    vscode.commands.registerCommand('snagboat.relabelShellCalls', () => runRelabel({ core, reload })),
     vscode.commands.registerCommand('snagboat.removeClaudeHooks', async () => {
       const folders = vscode.workspace.workspaceFolders ?? [];
       if (folders.length === 0) {
@@ -855,17 +848,8 @@ export async function activate(context: vscode.ExtensionContext): Promise<Snagbo
       let days = 0;
       let records = 0;
       try {
-        await runStorageOp(async () => {
-          await eventLog.flush();
-          for (const day of await eventLog.listDays()) {
-            if (!(await eventLog.readDay(day)).some(hasCapturedText)) continue;
-            await eventLog.rewriteDay(day, (events) => events.map(withoutCapturedText));
-            days += 1;
-          }
-          await reloadFromLog();
-          // Commit bodies and plan item text: the core rewrites its record files, between its own appends.
-          records = await core.removeCapturedText();
-        });
+        ({ days, removed: records } = await core.removeCapturedText());
+        await reload();
       } catch (err) {
         vscode.window.showErrorMessage(`Snagboat: failed to remove captured text: ${String(err)}`);
         return;
@@ -879,28 +863,13 @@ export async function activate(context: vscode.ExtensionContext): Promise<Snagbo
         'Delete'
       );
       if (choice !== 'Delete') return;
-      // Queued behind any other rewrite so the two never touch the same files at once.
-      // In-memory state is reset in the same continuation as the last file
-      // delete, so no event can land between the wipe and the reset.
-      const clearOp = storageQueue.then(holding(async () => {
-        await aggregateStore.clear();
-        await eventLog.clear();
-        await responseLog.clear();
-        aggregate.reset();
-        todayAggregate.reset();
-        dailyHistory.reset();
-        sessionIndex.reset();
-        sessions.close();
-        eventStore.reset();
-        loggedIds.clear();
-      }));
-      storageQueue = clearOp.catch(() => undefined);
       try {
-        await clearOp;
+        await core.clear();
       } catch (err) {
-        vscode.window.showErrorMessage(`Snagboat: failed to clear event log: ${String(err)}`);
+        vscode.window.showErrorMessage(`Snagboat: failed to clear event log: ${err instanceof Error ? err.message : String(err)}`);
         return;
       }
+      await reload();
       refresh();
       vscode.window.showInformationMessage('Snagboat: event log cleared.');
     })
@@ -934,6 +903,7 @@ export async function activate(context: vscode.ExtensionContext): Promise<Snagbo
     {
       onEvents: (events) => events.forEach(handleEvent),
       onFindings: applyCoreFindings,
+      onRewritten: () => void reload(),
       onReplayed: () => health.report('core', 'feed', undefined),
       onLost: () => health.report('core', 'feed', "lost the core service; reconnecting (findings shown are its last)"),
     },

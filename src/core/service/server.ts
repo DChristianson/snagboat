@@ -15,7 +15,9 @@ import { ContainerCollectors } from './containerCollectors';
 import { CheckpointStore } from '../checkpointStore';
 import { effectiveSettings, loadConfig } from '../config';
 import { isProcessAlive } from '../processes';
-import { RETENTION_INTERVAL_MS, StoreWriter } from './storeWriter';
+import { RETENTION_INTERVAL_MS, StoreWriter, WorkspaceHeldError } from './storeWriter';
+import { BackfillDay, BackfillResult, RelabelResult, StoreMaintenance } from './maintenance';
+import type { AuditEntry } from '../../advisor/audit';
 import { EventLog } from '../eventLog';
 import { TodayAggregate } from '../aggregate';
 import { FindingsService, WorkspaceFindings } from './findings';
@@ -58,7 +60,7 @@ export interface FindingResponseMessage {
 }
 
 /** What this core offers beyond 3c-2's endpoints, so a client can tell an older core apart. */
-const CORE_FEATURES = ['events-stream', 'flush', 'retention', 'findings', 'plans', 'remove-captured-text'];
+const CORE_FEATURES = ['events-stream', 'flush', 'retention', 'findings', 'plans', 'remove-captured-text', 'maintenance'];
 
 /**
  * The core service (docs/design/architecture-rfc.md, step 3; handoff 3c-2):
@@ -134,9 +136,16 @@ const CORE_FEATURES = ['events-stream', 'flush', 'retention', 'findings', 'plans
  *                              key may make
  *   POST /retention            applies the token's workspaces' retention now (a window whose
  *                              retention settings changed) -> { changed: <days> }
- *   POST /captured-text/remove  not a reader: removes every commit body (git.jsonl) and plan item
- *                              text (plan.jsonl) in the token's workspaces' folders, for Snagboat:
- *                              Remove Captured Text -> { removed: <lines> }
+ *   POST /captured-text/remove  not a reader: removes every event's captured text, every commit body
+ *                              (git.jsonl) and plan item text (plan.jsonl) in the token's workspaces'
+ *                              folders, or { workspace }'s (the admin token must name one) -> { days, removed: <lines> }
+ *   GET  /backfill[?workspace=w]  the days a backfill can re-read; POST /backfill { workspace?, days, apply? }:
+ *                              what re-reading them changes, and with apply, rewrites them
+ *   POST /relabel              { workspace?, apply? }: past shell calls given the shell categories in use
+ *   POST /clear                { workspace? }: deletes the workspace's events, daily totals and finding responses
+ *   POST /advisor-audit        one entry for the advisor audit log (a window's request to a hosted advisor)
+ *                              None of these takes a reader. After a rewrite every open stream that sees the
+ *                              workspace gets "rewritten" { workspace }, and its client reads the folder again.
  *
  * POST /tokens takes { workspaces: [w], folders: [...] } for a saved multi-root workspace
  * (a .code-workspace file): projects in those folders are recorded under w while the token lives.
@@ -243,6 +252,20 @@ function isEvent(e: unknown): e is NormalizedEvent {
   );
 }
 
+/** An audit entry from a request's body: its known fields only. */
+function auditEntry(body: unknown): AuditEntry {
+  const o = (body ?? {}) as Record<string, unknown>;
+  const strings = ['ts', 'provider', 'baseUrl', 'model', 'capability', 'sha256'];
+  if (!strings.every((k) => typeof o[k] === 'string') || Number.isNaN(Date.parse(o.ts as string)) || typeof o.bytes !== 'number' || (o.outcome !== 'ok' && o.outcome !== 'error')) {
+    throw new HttpError(400, 'body must be an advisor audit entry');
+  }
+  const e = o as unknown as AuditEntry;
+  return {
+    ts: e.ts, provider: e.provider, ...(typeof o.kind === 'string' ? { kind: o.kind } : {}), baseUrl: e.baseUrl, model: e.model, capability: e.capability,
+    bytes: e.bytes, sha256: e.sha256, outcome: e.outcome, ...(typeof o.payload === 'string' ? { payload: o.payload } : {}),
+  };
+}
+
 function lockFile(home: string): string {
   return path.join(home, 'core.lock');
 }
@@ -286,6 +309,7 @@ export class CoreService {
   readonly stopped: Promise<void>;
   private readonly server: http.Server;
   private readonly writer: StoreWriter;
+  private readonly maintenance: StoreMaintenance;
   private readonly findings: FindingsService;
   private readonly sessionPages: SessionPages;
   private readonly suggestions: SuggestionsService;
@@ -324,16 +348,14 @@ export class CoreService {
 
   private constructor(private readonly opts: CoreOptions) {
     this.writer = new StoreWriter(opts.home);
+    this.maintenance = new StoreMaintenance(opts.home, this.writer);
     this.findings = new FindingsService({
       home: opts.home,
       onChange: (result) => {
         for (const listener of this.findingsListeners) listener(result);
       },
       // A .code-workspace window registered its folders with its token; its settings are its first folder's.
-      settingsDir: (workspace) => {
-        for (const folders of this.tokenFolders.values()) for (const [folder, w] of folders) if (w === workspace) return folder;
-        return undefined;
-      },
+      settingsDir: (workspace) => this.settingsFolder(workspace),
       log: (line) => this.log(line),
       record: (workspace, events) => {
         this.writer.write(events.map((e) => ({ ...e, workspace }))).catch((err) => this.log(`couldn't record a finding response: ${err instanceof Error ? err.message : String(err)}`));
@@ -346,6 +368,8 @@ export class CoreService {
     });
     this.linker = new LinkerJob(opts.home, this.writer, { log: (line) => this.log(line), debounceMs: (opts.collect ?? true) ? (opts.linkerDebounceMs ?? LINKER_DEBOUNCE_MS) : 0 });
     this.writer.onWritten((workspace, events) => this.findings.ingest(workspace, events));
+    this.writer.onRewritten((workspace) => this.linker.rewritten(workspace));
+    this.writer.onRewritten((workspace) => this.findings.rewritten(workspace));
     this.sessionPages = new SessionPages(opts.home, this.findings);
     // One set of model advisors, so a request waiting for your approval is the same one wherever it shows.
     const models = new CoreAdvisors(opts.home, opts.fetchImpl, (line) => this.log(line));
@@ -643,9 +667,19 @@ export class CoreService {
         return send(200, { changed: await this.writer.runRetention((w) => sees(scope, w)) });
       }
       if (route === 'POST /captured-text/remove') {
-        req.resume();
-        if (scope.reader) throw new HttpError(403, 'this token reads; it can\'t remove captured text');
-        return send(200, { removed: await this.writer.removeCapturedText((w) => sees(scope, w)) });
+        return send(200, await this.removeCapturedText(scope, await this.readBody(req, 4096)));
+      }
+      if (route === 'GET /backfill') return send(200, { days: await this.backfillDays(scope, url.searchParams.get('workspace')) });
+      if (route === 'POST /backfill') return send(200, await this.backfill(scope, await this.readBody(req, 64 * 1024)));
+      if (route === 'POST /relabel') return send(200, await this.relabel(scope, await this.readBody(req, 4096)));
+      if (route === 'POST /clear') {
+        await this.maintenance.clear(this.rewritable(scope, ((await this.readBody(req, 4096)) as { workspace?: unknown } | null)?.workspace));
+        return send(200, { cleared: true });
+      }
+      if (route === 'POST /advisor-audit') {
+        if (scope.reader) throw new HttpError(403, 'this token reads; it can\'t write the audit log');
+        await this.writer.appendAudit(auditEntry(await this.readBody(req)));
+        return send(200, { written: true });
       }
       if (route === 'POST /tokens') return send(200, this.mintToken(scope, await this.readBody(req)));
       if (route === 'GET /events/stream') return this.stream(scope, url.searchParams.get('changedSince'), req, res);
@@ -695,9 +729,61 @@ export class CoreService {
     } catch (err) {
       req.resume();
       if (err instanceof HttpError) return send(err.status, { error: err.message });
+      if (err instanceof WorkspaceHeldError) return send(409, { error: err.message });
       this.log(`request failed: ${err instanceof Error ? err.message : String(err)}`);
       send(500, { error: 'internal error' });
     }
+  }
+
+  /** A .code-workspace workspace's first folder, which its window registered with its token. */
+  private settingsFolder(workspace: string): string | undefined {
+    for (const folders of this.tokenFolders.values()) for (const [folder, w] of folders) if (w === workspace) return folder;
+    return undefined;
+  }
+
+  /** The workspace a rewrite names, or the token's only one; a reader rewrites nothing, and the admin token must name one. */
+  private rewritable(scope: Scope, workspace: unknown): string {
+    if (scope.reader) throw new HttpError(403, 'this token reads; it can\'t change the store');
+    const w = typeof workspace === 'string' ? workspace : !scope.admin && scope.workspaces.length === 1 ? scope.workspaces[0] : undefined;
+    if (w === undefined) throw new HttpError(400, 'name the workspace: { "workspace": "..." }');
+    this.store(scope, w);
+    return w;
+  }
+
+  private backfillDays(scope: Scope, workspace: string | null): Promise<BackfillDay[]> {
+    return this.maintenance.backfillDays(this.rewritable(scope, workspace ?? undefined));
+  }
+
+  private backfill(scope: Scope, body: unknown): Promise<BackfillResult> {
+    const b = (body ?? {}) as { workspace?: unknown; days?: unknown; apply?: unknown };
+    const workspace = this.rewritable(scope, b.workspace);
+    if (!Array.isArray(b.days) || b.days.length === 0 || !b.days.every((d) => typeof d === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(d))) {
+      throw new HttpError(400, 'body must be { "days": ["YYYY-MM-DD", ...], "apply": true | false }');
+    }
+    const values = effectiveSettings(this.opts.home, workspaceInfoOf(workspace).folder ?? this.settingsFolder(workspace) ?? workspace).values;
+    return this.maintenance.backfill(workspace, b.days as string[], { captureContent: values.captureContent !== false, limits: captureLimitsFrom(values) }, b.apply === true);
+  }
+
+  private async relabel(scope: Scope, body: unknown): Promise<RelabelResult> {
+    const b = (body ?? {}) as { workspace?: unknown; apply?: unknown };
+    const workspace = this.rewritable(scope, b.workspace);
+    // Evaluating loads the shell categories in use now.
+    await this.findings.current(workspace);
+    return this.maintenance.relabel(workspace, b.apply === true);
+  }
+
+  private async removeCapturedText(scope: Scope, body: unknown): Promise<{ days: number; removed: number }> {
+    const named = (body as { workspace?: unknown } | null)?.workspace;
+    const targets = !scope.admin && !scope.reader && named === undefined ? this.visibleStores(scope).map((s) => s.workspace) : [this.rewritable(scope, named)];
+    let days = 0;
+    for (const w of targets) {
+      // An earlier Snagboat's window holds its folder while it removes its events' text itself, then asks for the records'.
+      days += await this.maintenance.removeEventText(w).catch((err) => {
+        if (named === undefined && err instanceof WorkspaceHeldError) return 0;
+        throw err;
+      });
+    }
+    return { days, removed: await this.writer.removeCapturedText((w) => targets.includes(w)) };
   }
 
   /** A project folder's settings (config.json, .snagboat.json), cached for a few seconds: collectors ask per chunk. */
@@ -784,6 +870,9 @@ export class CoreService {
     };
     // Registered before the replay, so nothing written meanwhile falls between the two (the client drops repeats by eventId).
     const stop = this.writer.onWritten((workspace, events) => visible(workspace) && send(events));
+    const stopRewritten = this.writer.onRewritten((workspace) => {
+      if (!res.destroyed && visible(workspace)) res.write(`event: rewritten\ndata: ${JSON.stringify({ workspace })}\n\n`);
+    });
     const ping = setInterval(() => res.write(': ping\n\n'), STREAM_PING_MS);
     ping.unref();
     this.streams += 1;
@@ -801,6 +890,7 @@ export class CoreService {
     res.on('close', () => {
       this.stoppingStreams.delete(sayStopping);
       stopFindings?.();
+      stopRewritten();
       stop();
       clearInterval(ping);
       this.streams -= 1;

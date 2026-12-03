@@ -8,7 +8,8 @@ import { CoreService } from '../core/service/server';
 import { containersAllowed, effectiveSettings, loadConfig, saveConfig, withContainerFolder } from '../core/config';
 import { ContainerFolderStatus, ContainerProjectsScan, containerProjectsDir, readContainerStatus, scanContainerProjects } from '../core/containerTranscripts';
 import { ensureCore, findCore } from '../core/service/lifecycle';
-import { coreRequest, liveCore } from '../core/service/coreFile';
+import { CoreInfo, coreRequest, liveCore } from '../core/service/coreFile';
+import type { BackfillDay, BackfillResult, RelabelResult } from '../core/service/maintenance';
 import { applyDevcontainerPlan, describePlan, DevcontainerPlan, planDevcontainer, unifiedDiff } from '../core/devcontainerSetup';
 import * as fs from 'fs';
 import { openInBrowser } from '../core/openInBrowser';
@@ -26,7 +27,8 @@ import { Action, parseRuleOption } from '../core/filter';
  * The snagboat CLI (docs/design/architecture-rfc.md, step 3): read the event
  * logs the VS Code extension writes, from a terminal or an agent, without VS
  * Code running. Every command prints JSON with --json. Only `migrate`,
- * `containers allow|deny` and `export` write: migrate only to the per-user store (it copies,
+ * `containers allow|deny`, `export` and, through the core and only with --yes, `backfill`,
+ * `relabel`, `remove-text` and `clear-log` write: migrate only to the per-user store (it copies,
  * never moves or deletes), containers its list in ~/.snagboat/config.json and,
  * with --edit, the folder's dev container config (core/devcontainerSetup.ts), export
  * its --out folder and, in the project's folder of the store, its privacy filter's decisions and
@@ -101,6 +103,15 @@ commands:
   migrate             copy every VS Code store into the per-user store (~/.snagboat/data);
                       copies only, leaving the VS Code stores as they are, and a rerun copies
                       only what's new
+  backfill [--day <date>]... [--yes]
+                      re-read the transcripts behind the current workspace's days that older
+                      versions logged incompletely (or the days you name) and rewrite them
+  relabel [--yes]     give the workspace's past shell calls the shell categories in use
+  remove-text --yes   delete the workspace's captured text: prompts, replies, tool inputs' text,
+                      commit message bodies and plan items' text. Can't be undone
+  clear-log --yes     delete the workspace's events, daily totals and finding responses. Can't be
+                      undone. The core makes these four changes; without --yes, backfill and
+                      relabel only say what would change, and the other two do nothing
   version             print the version
 
 options:
@@ -115,6 +126,8 @@ options:
                       (only accept events and hooks)
   --idle-minutes <n>  serve, core start: stop after n minutes with no requests (default 30; 0 never)
   --no-open           open: print the link instead of opening a browser
+  --yes               backfill, relabel, remove-text, clear-log: make the change
+  --day <date>        backfill: a day to re-read (YYYY-MM-DD); repeatable
   --dry-run           migrate: count what would be copied, and write nothing
   --verify <file>     migrate: don't copy; check the per-user store against a baseline saved
                       with \`snagboat sessions --all --json --store vscode\` before migrating
@@ -151,6 +164,8 @@ interface Options {
   cwd?: string;
   store?: 'vscode' | 'user';
   dryRun?: boolean;
+  yes?: boolean;
+  day?: string[];
   verify?: string;
   port?: number;
   idleMinutes?: number;
@@ -180,6 +195,12 @@ export function parseArgs(argv: string[]): Options | string {
     if (a === '--json') opts.json = true;
     else if (a === '--all') opts.all = true;
     else if (a === '--dry-run') opts.dryRun = true;
+    else if (a === '--yes') opts.yes = true;
+    else if (a === '--day') {
+      const value = argv[++i];
+      if (value === undefined || !/^\d{4}-\d{2}-\d{2}$/.test(value)) return `--day takes a date (YYYY-MM-DD), not ${value ?? 'nothing'}`;
+      opts.day = [...(opts.day ?? []), value];
+    }
     else if (a === '--no-collect') opts.noCollect = true;
     else if (a === '--no-open') opts.noOpen = true;
     else if (a === '--edit') opts.edit = true;
@@ -494,6 +515,11 @@ export async function runCli(argv: string[], io: CliIo, version: string): Promis
       );
       return 0;
     }
+    case 'backfill':
+    case 'relabel':
+    case 'remove-text':
+    case 'clear-log':
+      return maintenanceCommand(command, parsed, cwd, io);
     case 'core': {
       const home = userHome();
       const sub = rest[0];
@@ -629,6 +655,74 @@ export async function runCli(argv: string[], io: CliIo, version: string): Promis
     default:
       io.err(`unknown command ${command}\n\n${USAGE}`);
       return 2;
+  }
+}
+
+/** snagboat backfill, relabel, remove-text and clear-log: the core's rewrites of the current workspace's store (service/maintenance.ts). */
+async function maintenanceCommand(command: 'backfill' | 'relabel' | 'remove-text' | 'clear-log', parsed: Options, cwd: string, io: CliIo): Promise<number> {
+  const fail = (message: string) => {
+    io.err(message + '\n');
+    return 1;
+  };
+  if (parsed.all || parsed.store === 'vscode' || process.env.SNAGBOAT_STORE) return fail(`${command} changes one workspace of the per-user store: it takes no --all, --store vscode or SNAGBOAT_STORE`);
+  const stores = selectStores(findUserStores(), cwd, false).filter((st) => st.workspace);
+  if (stores.length === 0) return fail(noStoreMessage(cwd, false, 0));
+  if (stores.length > 1) return fail(`more than one workspace matches (${stores.map((s) => s.workspace).join(', ')}); run this in one's folder, or name it with --cwd`);
+  const workspace = stores[0].workspace!;
+  if ((command === 'remove-text' || command === 'clear-log') && !parsed.yes) {
+    const what = command === 'clear-log' ? 'all events, daily totals and finding responses' : 'all captured text';
+    return fail(`${command} deletes ${what} of ${workspace} and can't be undone; add --yes to do it`);
+  }
+  let info: CoreInfo;
+  try {
+    info = await ensureCore(userHome(), __filename, { idleMinutes: parsed.idleMinutes });
+  } catch (err) {
+    return fail(`the core couldn't start: ${err instanceof Error ? err.message : String(err)}`);
+  }
+  // An older core would take remove-text's request for every workspace.
+  const health = await coreRequest(info.port, info.token, 'GET', '/health').catch(() => undefined);
+  const features = (health?.body as { features?: unknown } | undefined)?.features;
+  if (!Array.isArray(features) || !features.includes('maintenance')) return fail('the running core is older than this command; run "snagboat core stop" and try again');
+  const ask = async <T>(method: 'GET' | 'POST', urlPath: string, body?: unknown): Promise<T> => {
+    const res = await coreRequest(info.port, info.token, method, urlPath, body, 10 * 60_000);
+    if (res.status !== 200) throw new Error((res.body as { error?: string })?.error ?? `the core answered ${res.status}`);
+    return res.body as T;
+  };
+  const apply = parsed.yes === true;
+  const print = (value: unknown, text: string) => io.out(parsed.json ? JSON.stringify(value, null, 2) + '\n' : text + '\n');
+  const n = (count: number, one: string) => `${count} ${one}${count === 1 ? '' : 's'}`;
+  const again = apply ? '' : '\nNothing changed; add --yes to do it.';
+  try {
+    if (command === 'backfill') {
+      const days = parsed.day ?? (await ask<{ days: BackfillDay[] }>('GET', `/backfill?workspace=${encodeURIComponent(workspace)}`)).days.filter((d) => d.needed).map((d) => d.day);
+      const none = { applied: false, days: [], missing: [], losesText: false } satisfies BackfillResult;
+      const r = days.length === 0 ? none : await ask<BackfillResult>('POST', '/backfill', { workspace, days, apply });
+      if (r.days.length === 0) print(r, `${workspace}: nothing to backfill`);
+      else {
+        const line = (s: BackfillResult['days'][number]['before']) => `${s.modelCalls} model calls (${s.unlinkedCalls} unlinked), ${s.toolCalls} tool calls, ${s.turnEnds} turn ends`;
+        print(
+          r,
+          [
+            `${workspace}: ${apply ? 'backfilled' : 'would backfill'} ${n(r.days.length, 'day')}`,
+            ...r.days.map((d) => `  ${d.day}${d.chosen ? '' : ' (receives misfiled events)'}: ${line(d.before)} -> ${line(d.after)}`),
+            ...(r.missing.length ? [`  ${n(r.missing.length, 'source file')} gone; their events stay as they are`] : []),
+            ...(r.losesText ? [`  captureContent is off, so stored prompts and reply excerpts on these days ${apply ? 'were' : 'will be'} removed`] : []),
+          ].join('\n') + again
+        );
+      }
+    } else if (command === 'relabel') {
+      const r = await ask<RelabelResult>('POST', '/relabel', { workspace, apply });
+      print(r, r.calls === 0 ? `${workspace}: shell calls already match the shell categories in use` : `${workspace}: ${apply ? 'relabelled' : 'would relabel'} ${n(r.calls, 'shell call')} over ${n(r.days, 'day')}${again}`);
+    } else if (command === 'remove-text') {
+      const r = await ask<{ days: number; removed: number }>('POST', '/captured-text/remove', { workspace });
+      print(r, `${workspace}: removed captured text from ${n(r.days, 'day')} of events and ${n(r.removed, 'commit or plan record')}`);
+    } else {
+      const r = await ask('POST', '/clear', { workspace });
+      print(r, `${workspace}: event log cleared`);
+    }
+    return 0;
+  } catch (err) {
+    return fail(err instanceof Error ? err.message : String(err));
   }
 }
 

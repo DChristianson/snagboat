@@ -4,11 +4,12 @@ import * as path from 'path';
 import { NormalizedEvent } from '@snagboat/schema';
 import type { WorkspaceFindings } from './findings';
 import type { FindingState, Response } from './responses';
-import { workspaceKey } from '../userStore';
-import { claimWorkspace, releaseClaim } from './claims';
+import { AuditEntry, AuditLog } from '../../advisor/audit';
+import { userDataDir, workspaceKey } from '../userStore';
+import type { BackfillDay, BackfillResult, RelabelResult } from './maintenance';
 import { CoreInfo, coreRequest } from './coreFile';
 import { ensureCore, findCore } from './lifecycle';
-import { removeStoreRecordText, spoolDir } from './storeWriter';
+import { spoolDir } from './storeWriter';
 
 /**
  * A front door's connection to the core for one workspace (3c-3c: every VS
@@ -22,7 +23,8 @@ import { removeStoreRecordText, spoolDir } from './storeWriter';
  *     reattaches when some other front door starts one;
  *   - posts the events only it sees (VS Code's edits, Copilot's telemetry),
  *     and if the core can't take them, spools them where the core picks them up;
- *   - holds the workspace's folder while a command rewrites days (claims.ts);
+ *   - asks the core to rewrite its days (backfill, relabel, removing captured
+ *     text, clearing the log), and hears when anyone's rewrite is done;
  *   - asks the core to apply the workspace's retention now.
  */
 
@@ -46,6 +48,8 @@ export interface StreamHandlers {
   onReplayed?: () => void;
   /** The workspace's findings and early warnings, worked out by the core: the current ones on (re)connect, then each change (3c-3d). */
   onFindings?: (result: WorkspaceFindings) => void;
+  /** The workspace's stored days were rewritten (from any front door): what was read from them is out of date. */
+  onRewritten?: () => void;
   /** The stream ended (the core went away or is restarting); events and findings stop until it's back. */
   onLost?: () => void;
 }
@@ -53,8 +57,8 @@ export interface StreamHandlers {
 /** What a core must offer (GET /health "features") for a client to use it. */
 const REQUIRED_FEATURES = ['events-stream', 'flush', 'retention', 'findings'];
 const RETRY_MS = [500, 1_000, 2_000, 5_000, 10_000, 30_000];
-/** How long a hold waits for the core to finish the writes it started. */
-const FLUSH_TIMEOUT_MS = 60_000;
+/** A backfill re-reads every chosen day's transcripts. */
+const MAINTENANCE_TIMEOUT_MS = 10 * 60_000;
 
 let spoolSeq = 0;
 
@@ -193,6 +197,10 @@ export class CoreClient {
       }
       return;
     }
+    if (event === 'rewritten') {
+      handlers.onRewritten?.();
+      return;
+    }
     if (event === 'replayed') {
       this.failures = 0;
       this.coreStopped = false;
@@ -290,35 +298,6 @@ export class CoreClient {
     await fs.promises.rename(temp, path.join(dir, name));
   }
 
-  /**
-   * Runs op with the workspace's folder held: the core writes nothing there
-   * meanwhile (it spools), and ingests what it spooled once op is done. If
-   * the core can't confirm it has finished the writes it started, op doesn't
-   * run: rewriting a day under one of them could lose it.
-   */
-  async hold<T>(storeDir: string, op: () => Promise<T>): Promise<T> {
-    claimWorkspace(storeDir, process.pid, { hold: true });
-    try {
-      await this.flush();
-      return await op();
-    } finally {
-      releaseClaim(storeDir);
-      await this.flush().catch((err) => this.opts.log?.(`the core will pick up what it spooled later: ${err instanceof Error ? err.message : String(err)}`));
-    }
-  }
-
-  /** Waits for the core's writes in flight. No core running counts as done: nothing is writing. */
-  private async flush(): Promise<void> {
-    let res;
-    try {
-      res = await this.request401('POST', '/flush', {}, FLUSH_TIMEOUT_MS);
-    } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ECONNREFUSED' && !(await this.find())) return;
-      throw new Error(`the core didn't confirm its writes were done: ${err instanceof Error ? err.message : String(err)}`);
-    }
-    if (res.status !== 200) throw new Error(`the core answered ${res.status} to a flush`);
-  }
-
   /** Asks the core to evaluate the workspace now (its rules or settings changed); a change arrives on the stream. */
   async findings(): Promise<WorkspaceFindings[]> {
     try {
@@ -365,22 +344,57 @@ export class CoreClient {
   }
 
   /**
-   * Removes every commit body and plan item text from this workspace's record files (its
-   * git.jsonl and plan.jsonl, not other workspaces', other worktrees of its repository included),
-   * for Snagboat: Remove Captured Text; how many lines lost their text. The core does it, between its own appends; with no core running nothing
-   * appends, so it's done here. Throws when a core answers but can't (one older than this).
+   * A change to the workspace's stored days (or its dry run), which only the core makes. Throws,
+   * saying why, when no core can take it: nothing is changed then.
    */
-  async removeCapturedText(): Promise<number> {
+  private async maintain<T>(method: 'GET' | 'POST', urlPath: string, body?: unknown): Promise<T> {
     let res;
     try {
-      res = await this.request401('POST', '/captured-text/remove', {}, 120_000);
+      res = await this.request401(method, urlPath, body, MAINTENANCE_TIMEOUT_MS);
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === 'ECONNREFUSED' && !(await this.find())) return removeStoreRecordText(this.opts.home, (w) => w === this.opts.workspace);
-      throw new Error(`the core didn't remove commit messages and plan text: ${err instanceof Error ? err.message : String(err)}`);
+      if ((err as NodeJS.ErrnoException).code === 'ECONNREFUSED') throw new Error("Snagboat's core isn't running, so nothing was changed; start it with \"snagboat core start\" and try again");
+      throw new Error(`the core didn't answer, so the change may or may not be done: ${err instanceof Error ? err.message : String(err)}`);
     }
-    if (res.status === 404) throw new Error('the running core is older than this extension, so commit messages and plan text were kept; stop it with "snagboat core stop" and run this again');
-    if (res.status !== 200) throw new Error(`the core answered ${res.status} to removing commit messages and plan text`);
-    return Number((res.body as { removed?: number }).removed ?? 0);
+    if (res.status === 404 && /no such endpoint/.test(String((res.body as { error?: unknown })?.error))) {
+      throw new Error('the running core is older than this extension; stop it with "snagboat core stop", reload and try again');
+    }
+    if (res.status !== 200) throw new Error(String((res.body as { error?: unknown })?.error ?? `the core answered ${res.status}`));
+    return res.body as T;
+  }
+
+  /** The days a backfill can re-read, newest first. */
+  async backfillDays(): Promise<BackfillDay[]> {
+    return (await this.maintain<{ days: BackfillDay[] }>('GET', `/backfill?workspace=${encodeURIComponent(this.opts.workspace)}`)).days;
+  }
+
+  backfill(days: string[], apply: boolean): Promise<BackfillResult> {
+    return this.maintain('POST', '/backfill', { workspace: this.opts.workspace, days, apply });
+  }
+
+  relabel(apply: boolean): Promise<RelabelResult> {
+    return this.maintain('POST', '/relabel', { workspace: this.opts.workspace, apply });
+  }
+
+  /** Removes the workspace's captured text: from its events (days changed) and its commit and plan records (lines changed). */
+  async removeCapturedText(): Promise<{ days: number; removed: number }> {
+    const res = await this.maintain<{ days?: number; removed: number }>('POST', '/captured-text/remove', { workspace: this.opts.workspace });
+    // An older core removes only the records' text: never report that as done.
+    if (res.days === undefined) throw new Error('the running core is older than this extension, so events kept their text; stop it with "snagboat core stop", reload and try again');
+    return { days: res.days, removed: res.removed };
+  }
+
+  async clear(): Promise<void> {
+    await this.maintain('POST', '/clear', { workspace: this.opts.workspace });
+  }
+
+  /** Records a request to a hosted advisor. Written here when no core takes it, so it's never lost. */
+  async audit(entry: AuditEntry): Promise<void> {
+    try {
+      if ((await this.request401('POST', '/advisor-audit', entry)).status === 200) return;
+    } catch {
+      // no core: below
+    }
+    await new AuditLog(userDataDir(this.opts.home)).append(entry);
   }
 
   close(): void {
