@@ -1,7 +1,9 @@
 import * as fs from 'fs';
 import * as path from 'path';
 import { eventDay, NormalizedEvent, STORE_RECORD_FILES, StoreRecord } from '@snagboat/schema';
-import { effectiveSettings } from '../config';
+import { AuditEntry, AuditLog } from '../../advisor/audit';
+import { ResponseLog } from '../../heuristics/responses';
+import { effectiveSettings, loadConfig } from '../config';
 import { EventLog } from '../eventLog';
 import { AggregateStore, applyRetention, EventSink, oldestKeptDay, oldestTextDay, RetentionPolicy } from '../retention';
 import { appendStoreRecords, pruneStoreFile, removeStoreRecords, removeStoreText, stripStoreText } from '../storeRecordFiles';
@@ -36,6 +38,23 @@ export type ClaimedPolicy = (event: NormalizedEvent, claim: Claim) => 'spool' | 
 
 /** Told of each batch written to a workspace's store (stored raw or merged into an aggregate): the live feed (GET /events/stream). */
 export type WrittenListener = (workspace: string, events: NormalizedEvent[]) => void;
+
+/** Told, before anything else is written, that a workspace's stored days were rewritten (StoreWriter.rewrite). */
+export type RewrittenListener = (workspace: string) => void | Promise<void>;
+
+/** The folder of a workspace being rewritten. */
+export interface RewriteStore {
+  dir: string;
+  log: EventLog;
+  aggregates: AggregateStore;
+}
+
+/** A window of an earlier Snagboat holds the workspace's folder, so it can't be rewritten now. */
+export class WorkspaceHeldError extends Error {
+  constructor(workspace: string, pid: number) {
+    super(`${workspace} is held by another process (pid ${pid}); try again when it's done`);
+  }
+}
 
 export function spoolDir(home: string): string {
   return path.join(userDataDir(home), 'spool', 'events');
@@ -87,6 +106,7 @@ export class StoreWriter {
   private readonly stores = new Map<string, OpenStore>();
   private queue: Promise<unknown> = Promise.resolve();
   private readonly listeners = new Set<WrittenListener>();
+  private readonly rewrittenListeners = new Set<RewrittenListener>();
 
   constructor(private readonly home: string, private readonly now: () => number = Date.now) {}
 
@@ -99,6 +119,44 @@ export class StoreWriter {
   onWritten(listener: WrittenListener): () => void {
     this.listeners.add(listener);
     return () => this.listeners.delete(listener);
+  }
+
+  /** Calls the listener after each rewrite; returns a function that stops it. */
+  onRewritten(listener: RewrittenListener): () => void {
+    this.rewrittenListeners.add(listener);
+    return () => this.rewrittenListeners.delete(listener);
+  }
+
+  /**
+   * Runs op, which rewrites days of the workspace, with nothing else written meanwhile. Listeners
+   * hear of it even when op fails, since earlier days may have changed, and are waited for, so what
+   * they reload is complete. They must not wait for a write.
+   */
+  rewrite<T>(workspace: string, op: (store: RewriteStore) => Promise<T>): Promise<T> {
+    return this.serial(async () => {
+      const claim = claimOf(workspaceStoreDir(this.home, workspace));
+      if (claim) throw new WorkspaceHeldError(workspace, claim.pid);
+      const store = await this.open(workspace);
+      await store.log.flush();
+      try {
+        return await op(store);
+      } finally {
+        // Its days and event ids are read again the next time it's written.
+        this.stores.delete(workspace);
+        for (const listener of this.rewrittenListeners) {
+          try {
+            await listener(workspace);
+          } catch {
+            // a listener's failure is its own
+          }
+        }
+      }
+    });
+  }
+
+  /** Adds an entry to the advisor audit log, serialized with its pruning. */
+  appendAudit(entry: AuditEntry): Promise<void> {
+    return this.serial(() => new AuditLog(userDataDir(this.home)).append(entry));
   }
 
   /**
@@ -236,6 +294,8 @@ export class StoreWriter {
     let changed = 0;
     for (const s of listUserStores(this.home)) {
       if (only && !only(s.workspace)) continue;
+      // Finding responses are the core's whoever holds the folder.
+      await new ResponseLog(s.dir).prune(Math.max(1, Math.floor(retentionPolicyFor(this.home, s.workspace).rawDays)), new Date(this.now()).toISOString());
       if (claimedBy(s.dir) !== undefined) {
         this.stores.delete(s.workspace);
         continue;
@@ -253,6 +313,11 @@ export class StoreWriter {
       // Commit bodies and plan item text follow textDays, as events' captured text does (by a commit's commit time, an item's updated time).
       const textCutoff = `${oldestTextDay(todayKey(this.now()), policy)}T00:00:00.000Z`;
       for (const file of STORE_TEXT_FILE_NAMES) await stripStoreText(path.join(s.dir, file), textCutoff);
+    }
+    // Shared by every workspace, so it follows the user's own rawDays.
+    if (!only) {
+      const rawDays = loadConfig(this.home).config.defaults['retention.rawDays'];
+      await new AuditLog(userDataDir(this.home)).prune(typeof rawDays === 'number' ? Math.max(1, Math.floor(rawDays)) : 90, new Date(this.now()).toISOString());
     }
     return changed;
   }

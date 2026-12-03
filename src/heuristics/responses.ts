@@ -84,19 +84,30 @@ export class ResponseTracker {
   }
 }
 
+/** Each file's queued work, across every ResponseLog on it, so pruning never loses an append. */
+const queues = new Map<string, Promise<void>>();
+
 /** Episodes as JSON lines in workspace storage, alongside the event log; kept for rawDays. */
 export class ResponseLog {
   readonly file: string;
-  private pending: Promise<void> = Promise.resolve();
 
   constructor(storageDir: string) {
     this.file = path.join(storageDir, 'finding-responses.jsonl');
   }
 
+  private queue(op: () => Promise<void>): Promise<void> {
+    const run = (queues.get(this.file) ?? Promise.resolve()).then(op);
+    const settled = run
+      .catch(() => undefined)
+      .then(() => {
+        if (queues.get(this.file) === settled) queues.delete(this.file);
+      });
+    queues.set(this.file, settled);
+    return run;
+  }
+
   append(episode: ResponseEpisode): void {
-    this.pending = this.pending
-      .then(() => fs.promises.appendFile(this.file, `${JSON.stringify(episode)}\n`))
-      .catch((err) => console.error('snagboat: failed to record a finding response', err));
+    this.queue(() => fs.promises.appendFile(this.file, `${JSON.stringify(episode)}\n`)).catch((err) => console.error('snagboat: failed to record a finding response', err));
   }
 
   /** Synchronous, for deactivation, when there's no waiting on promises. */
@@ -105,7 +116,11 @@ export class ResponseLog {
   }
 
   async readAll(): Promise<ResponseEpisode[]> {
-    await this.pending;
+    await queues.get(this.file);
+    return this.read();
+  }
+
+  private async read(): Promise<ResponseEpisode[]> {
     let text: string;
     try {
       text = await fs.promises.readFile(this.file, 'utf8');
@@ -125,17 +140,20 @@ export class ResponseLog {
   }
 
   /** Drops episodes that started before `days` ago. */
-  async prune(days: number, now: string): Promise<void> {
+  prune(days: number, now: string): Promise<void> {
     const cutoff = new Date(Date.parse(now) - days * 86_400_000).toISOString();
-    const all = await this.readAll();
-    const kept = all.filter((e) => e.startedAt >= cutoff);
-    if (kept.length === all.length) return;
-    await fs.promises.writeFile(this.file, kept.map((e) => `${JSON.stringify(e)}\n`).join(''));
+    return this.queue(async () => {
+      const all = await this.read();
+      const kept = all.filter((e) => e.startedAt >= cutoff);
+      if (kept.length === all.length) return;
+      const temp = `${this.file}.${process.pid}.tmp`;
+      await fs.promises.writeFile(temp, kept.map((e) => `${JSON.stringify(e)}\n`).join(''), { mode: 0o600 });
+      await fs.promises.rename(temp, this.file);
+    });
   }
 
-  async clear(): Promise<void> {
-    await this.pending;
-    await fs.promises.rm(this.file, { force: true });
+  clear(): Promise<void> {
+    return this.queue(() => fs.promises.rm(this.file, { force: true }));
   }
 }
 

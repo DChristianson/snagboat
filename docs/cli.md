@@ -29,6 +29,20 @@ node dist/snagboat.js sessions --all --store vscode   # read VS Code's stores, n
 
 VS Code starts the core and each window is its client. The core collects and writes, and a window shows its own workspace from it ([handoff](design/handoff-3c.md)).
 
+## Changing what's stored
+
+Four commands change the current folder's workspace (or `--cwd`'s), as VS Code's commands do. The core makes the change, started if needed, and open windows follow:
+
+```sh
+snagboat backfill               # what re-reading the transcripts of incompletely logged days would change
+snagboat backfill --day 2026-11-03 --yes   # rewrite that day (repeat --day; without it, every day that needs it)
+snagboat relabel --yes          # past shell calls get the shell categories in use (without --yes, a count)
+snagboat remove-text --yes      # delete captured text from events, commits and plan items; can't be undone
+snagboat clear-log --yes        # delete events, daily totals and finding responses; can't be undone
+```
+
+Nothing changes without `--yes`. Each works on one workspace of the per-user store, so none takes `--all` or `--store vscode`. Shell categories are your user ones (`~/.snagboat/rules.json` and user settings), as the core labels new calls.
+
 ## Dev containers
 
 Claude Code sessions inside a dev container don't reach the core on your machine: the container keeps its own `~/.claude`. If the container bind-mounts its `~/.claude/projects` to `.snagboat/claude-projects/` in the project folder, the core here reads those transcripts too, for folders you allow:

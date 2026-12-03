@@ -1,47 +1,32 @@
 import * as vscode from 'vscode';
-import { EventLog } from '../core/eventLog';
-import { relabelShellCalls } from '../backfill/merge';
+import { CoreClient } from '../core/service/client';
 
 export interface RelabelDeps {
-  eventLog: EventLog;
-  runStorageOp(op: () => Promise<void>): Promise<void>;
-  reloadFromLog(): Promise<void>;
+  core: CoreClient;
+  /** Reloads every in-memory view of the log after the core has rewritten it. */
+  reload(): Promise<void>;
 }
 
-/** Snagboat: Relabel Shell Calls. Counts first, asks, then rewrites only the days that change. */
+/** Snagboat: Relabel Shell Calls. Has the core count first, asks, then has it rewrite only the days that change. */
 export async function runRelabel(deps: RelabelDeps): Promise<void> {
-  const { eventLog } = deps;
-  await eventLog.flush();
-  const days: string[] = [];
-  let total = 0;
-  for (const day of await eventLog.listDays()) {
-    const { changed } = relabelShellCalls(await eventLog.readDay(day));
-    if (changed > 0) {
-      days.push(day);
-      total += changed;
-    }
-  }
-  if (total === 0) {
-    void vscode.window.showInformationMessage("Snagboat: this workspace's shell calls already match the shell categories in use.");
-    return;
-  }
-  const choice = await vscode.window.showInformationMessage(
-    `Relabel ${total.toLocaleString()} shell call${total === 1 ? '' : 's'} over ${days.length} day${days.length === 1 ? '' : 's'}?`,
-    { modal: true, detail: "Past shell calls in this workspace's log get the shell categories in use now. Other workspaces keep their own labels until you relabel there." },
-    'Relabel'
-  );
-  if (choice !== 'Relabel') return;
+  const failed = (err: unknown) => void vscode.window.showErrorMessage(`Snagboat: relabelling failed: ${err instanceof Error ? err.message : String(err)}`);
+  let done;
   try {
-    await deps.runStorageOp(async () => {
-      try {
-        for (const day of days) await eventLog.rewriteDay(day, (current) => relabelShellCalls(current).events);
-      } finally {
-        await deps.reloadFromLog();
-      }
-    });
+    const { calls, days } = await deps.core.relabel(false);
+    if (calls === 0) {
+      void vscode.window.showInformationMessage("Snagboat: this workspace's shell calls already match the shell categories in use.");
+      return;
+    }
+    const choice = await vscode.window.showInformationMessage(
+      `Relabel ${calls.toLocaleString()} shell call${calls === 1 ? '' : 's'} over ${days} day${days === 1 ? '' : 's'}?`,
+      { modal: true, detail: "Past shell calls in this workspace's log get the shell categories in use now. Other workspaces keep their own labels until you relabel there." },
+      'Relabel'
+    );
+    if (choice !== 'Relabel') return;
+    done = await deps.core.relabel(true);
   } catch (err) {
-    void vscode.window.showErrorMessage(`Snagboat: relabelling failed: ${String(err)}`);
-    return;
+    return failed(err);
   }
-  void vscode.window.showInformationMessage(`Snagboat: relabelled ${total.toLocaleString()} shell call${total === 1 ? '' : 's'}.`);
+  await deps.reload();
+  void vscode.window.showInformationMessage(`Snagboat: relabelled ${done.calls.toLocaleString()} shell call${done.calls === 1 ? '' : 's'}.`);
 }

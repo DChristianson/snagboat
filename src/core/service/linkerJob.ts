@@ -93,6 +93,12 @@ export class LinkerJob {
     this.stopListening = writer.onWritten((workspace, events) => this.observe(workspace, events));
   }
 
+  /** A workspace's stored days were rewritten: its facts are read from its log again, and it's linked soon. */
+  rewritten(workspace: string): void {
+    this.facts.delete(workspace);
+    this.schedule(workspace);
+  }
+
   dispose(): void {
     this.stopListening();
     if (this.timer) clearTimeout(this.timer);

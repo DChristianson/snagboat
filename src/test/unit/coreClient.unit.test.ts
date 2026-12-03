@@ -6,7 +6,7 @@ import * as path from 'path';
 import { NormalizedEvent, StoreRecord } from '@snagboat/schema';
 import { sanitizeCwd } from '../../adapters/claude-code/workspace';
 import { EventLog } from '../../core/eventLog';
-import { claimedBy } from '../../core/service/claims';
+import { claimedBy, claimWorkspace, releaseClaim } from '../../core/service/claims';
 import { CoreClient } from '../../core/service/client';
 import { CoreInfo, coreRequest, readCoreFile } from '../../core/service/coreFile';
 import { CoreService } from '../../core/service/server';
@@ -156,7 +156,7 @@ async function main() {
     }
   });
 
-  test("holding the folder: the core writes nothing there, keeps (doesn't drop) the window's own project, and catches up after", async () => {
+  test("an earlier Snagboat's window holding the folder: the core writes nothing there, keeps (doesn't drop) the window's own project, and catches up after", async () => {
     const { home, projects, a } = machine();
     fs.mkdirSync(a, { recursive: true });
     const core = await start(home, { collect: true, claudeProjectsDir: projects, copilotSessionsDir: path.join(projects, '..', 'no-copilot') });
@@ -174,17 +174,17 @@ async function main() {
     try {
       transcript('before');
       await waitFor(() => f.got.some((e) => e.sessionId === 'before'), 15_000);
-      let during: string[] = [];
-      await f.client.hold(dir, async () => {
-        assert.strictEqual(claimedBy(dir), process.pid, 'held');
-        transcript('during');
-        await waitFor(() => fs.existsSync(spoolDir(home)) && fs.readdirSync(spoolDir(home)).length === 1, 15_000);
-        during = (await new EventLog(dir).readAll()).map((e) => e.sessionId);
-        // A rewrite: everything is cleared, as Clear Event Log does.
-        await new EventLog(dir).clear();
-      });
-      assert.ok(!during.includes('during'), 'nothing written while held');
+      // A window of an earlier Snagboat holds the folder: the core spools, and refuses to rewrite.
+      claimWorkspace(dir, process.pid, { hold: true });
+      transcript('during');
+      await waitFor(() => fs.existsSync(spoolDir(home)) && fs.readdirSync(spoolDir(home)).length === 1, 15_000);
+      assert.ok(!(await new EventLog(dir).readAll()).some((e) => e.sessionId === 'during'), 'nothing written while held');
+      await assert.rejects(f.client.clear(), /held by another process/);
+      await new EventLog(dir).clear();
+      releaseClaim(dir);
       assert.strictEqual(claimedBy(dir), undefined, 'let go');
+      const info = readCoreFile(home)!;
+      assert.strictEqual((await coreRequest(info.port, info.token, 'POST', '/flush', {}, 60_000)).status, 200);
       await waitFor(() => f.got.some((e) => e.sessionId === 'during'));
       const stored = (await new EventLog(dir).readAll()).map((e) => e.sessionId);
       assert.deepStrictEqual(stored, ['during'], 'spooled, then written once the hold ended; the cleared events stay cleared');
@@ -248,7 +248,7 @@ async function main() {
     }
   });
 
-  test("Remove Captured Text's commit bodies and plan text: this workspace's store only, through the core or, with no core, in the window", async () => {
+  test("Remove Captured Text's commit bodies and plan text: this workspace's store only, and only by the core", async () => {
     const { home, a, b } = machine();
     const at = new Date().toISOString();
     const commit = (sha: string): StoreRecord => ({ record: 'commit', version: 1, sha, parents: [], kind: 'commit', authoredAt: at, committedAt: at, author: 'a', committer: 'a', coAuthors: [], subject: 'subject', body: 'secret body', files: [], onBranches: [] });
@@ -266,16 +266,15 @@ async function main() {
     const core = await start(home);
     const client = await CoreClient.connect({ home, cliPath: '/nowhere', workspace: a, ensure: running(home) });
     try {
-      assert.strictEqual(await client.removeCapturedText(), 2, "a's commit body and plan text");
+      assert.deepStrictEqual(await client.removeCapturedText(), { days: 0, removed: 2 }, "a's commit body and plan text");
       assert.deepStrictEqual(secrets(a), []);
       assert.deepStrictEqual(secrets(b), ['git.jsonl', 'plan.jsonl'], "b's are untouched");
     } finally {
       await core.stop();
     }
     await seed();
-    assert.strictEqual(await client.removeCapturedText(), 2, 'no core running: nothing appends, so the window does it, for its own workspace');
-    assert.deepStrictEqual(secrets(a), []);
-    assert.deepStrictEqual(secrets(b), ['git.jsonl', 'plan.jsonl'], "b's are still untouched");
+    await assert.rejects(client.removeCapturedText(), /isn't running, so nothing was changed/);
+    assert.deepStrictEqual(secrets(a), ['git.jsonl', 'plan.jsonl']);
     client.close();
   });
 
@@ -310,9 +309,7 @@ async function main() {
     client.follow({ onEvents: (e) => got.push(...e.map((x) => x.eventId)), onReplayed: () => (replays += 1) }, new Date().toISOString());
     await client.post([ev('early')]);
     assert.strictEqual(fs.readdirSync(spoolDir(home)).length, 1, 'spooled for the core');
-    let ran = false;
-    await client.hold(workspaceStoreDir(home, a), async () => void (ran = true));
-    assert.ok(ran, 'no core running: nothing writes, so a hold goes ahead');
+    await assert.rejects(client.clear(), /isn't running, so nothing was changed/);
     const core = await start(home);
     try {
       await waitFor(() => replays === 1, 15_000);
@@ -341,8 +338,6 @@ async function main() {
       assert.strictEqual(ensured, 1, 'only the first connect asked to start one');
       core = await start(home);
       await waitFor(() => replays === 2, 15_000);
-      // Right after the restart, a hold re-authorizes for its flush.
-      await client.hold(workspaceStoreDir(home, a), async () => undefined);
       await client.post([ev('back')]);
       await waitFor(() => got.includes('back'));
     } finally {
