@@ -103,6 +103,25 @@ is_exporter() {
 # can succeed in two copies at once.
 claim() { (set -C; echo $$ > "$lock/pid") 2>/dev/null; }
 
+# Puts our pid in the place of a dead copy's ($1), never removing the lock: removing it let a
+# copy that had judged the same lock dead remove the one we had just made. One copy at a time
+# does it (the taking file, made exclusively), and only while the lock still names the dead
+# copy, so one that comes later finds our pid and leaves.
+take_over() {
+  if ! (set -C; echo $$ > "$lock/taking") 2>/dev/null; then
+    # A copy killed in the instant it held it leaves it behind: over a minute old, it's gone.
+    [ -n "$(find "$lock/taking" -maxdepth 0 -mmin +1 2>/dev/null)" ] || return 1
+    rm -f "$lock/taking"
+    (set -C; echo $$ > "$lock/taking") 2>/dev/null || return 1
+  fi
+  took=1
+  if [ "$(cat "$lock/pid" 2>/dev/null)" = "$1" ]; then
+    echo $$ > "$lock/pid.tmp.$$" && mv -f "$lock/pid.tmp.$$" "$lock/pid" && took=0
+  fi
+  rm -f "$lock/taking"
+  return $took
+}
+
 # One copy per folder: a lock folder holding the owner's pid.
 take_lock() {
   if mkdir "$lock" 2>/dev/null; then claim && return 0; fi
@@ -112,9 +131,9 @@ take_lock() {
   # the lock is over a minute old, when that copy died between the two.
   if [ -z "$old" ] && [ -z "$(find "$lock" -maxdepth 0 -mmin +1 2>/dev/null)" ]; then return 1; fi
   if [ -n "$old" ] && [ "$old" != $$ ] && kill -0 "$old" 2>/dev/null && is_exporter "$old"; then return 1; fi
-  rm -rf "$lock"
-  mkdir "$lock" 2>/dev/null || return 1
-  claim
+  take_over "$old" && return 0
+  # The lock went while we looked (its copy exited): make it afresh.
+  [ ! -d "$lock" ] && mkdir "$lock" 2>/dev/null && claim
 }
 
 own_lock() { [ "$(cat "$lock/pid" 2>/dev/null)" = $$ ]; }

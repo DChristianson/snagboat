@@ -267,6 +267,53 @@ test('beads-export.sh: one copy even when mkdir says it made a folder another co
   assert.ok(!fs.existsSync(lock));
 });
 
+test('beads-export.sh: copies that all find the same dead lock leave one running', async () => {
+  if (posixOnly) return;
+  const root = tmp();
+  const folder = path.join(root, 'proj');
+  fs.mkdirSync(path.join(folder, '.beads'), { recursive: true });
+  const bd = fakeBd(root);
+  fs.writeFileSync(bd.issues, issue('p-1', '2026-11-01T00:00:00Z') + '\n');
+  const lock = path.join(beadsExportDir(folder), 'export.lock');
+  fs.mkdirSync(lock, { recursive: true });
+  fs.writeFileSync(path.join(lock, 'pid'), '999999\n');
+  // An rm that removes anything in the lock in turn, 0.4 s apart: every copy has judged the lock dead
+  // before the first acts, and each acts after the one before has taken it.
+  const turns = path.join(root, 'turn');
+  fs.writeFileSync(
+    path.join(bd.bin, 'rm'),
+    ['#!/bin/sh', 'case "$*" in', '  *export.lock*)', '    n=1', `    while ! (set -C; : > '${turns}'.$n) 2>/dev/null; do n=$((n + 1)); done`, '    sleep "$(awk "BEGIN { print 0.4 * $n }")" ;;', 'esac', 'exec /bin/rm "$@"'].join('\n') + '\n',
+    { mode: 0o755 }
+  );
+  const env = { ...process.env, PATH: `${bd.bin}${path.delimiter}${process.env.PATH}`, BEADS_EXPORT_INTERVAL: '5' };
+  const copies = [1, 2, 3, 4].map(() => spawn('sh', [script, 'run', folder], { env, stdio: 'ignore' }));
+  try {
+    await new Promise((resolve) => setTimeout(resolve, 3500));
+    const running = copies.filter((c) => c.exitCode === null && c.signalCode === null);
+    assert.strictEqual(running.length, 1, `${running.length} copies running`);
+    assert.strictEqual(fs.readFileSync(path.join(lock, 'pid'), 'utf8').trim(), String(running[0].pid), 'the one running has the lock');
+    assert.ok(!fs.existsSync(path.join(lock, 'taking')));
+  } finally {
+    for (const c of copies) c.kill();
+  }
+  const gone = Date.now() + 5000;
+  while (fs.existsSync(lock) && Date.now() < gone) await new Promise((resolve) => setTimeout(resolve, 200));
+
+  // A taking file left by a copy killed while it held it: kept while fresh, cleared once over a minute old.
+  fs.unlinkSync(path.join(bd.bin, 'rm'));
+  fs.mkdirSync(lock);
+  fs.writeFileSync(path.join(lock, 'pid'), '999999\n');
+  fs.writeFileSync(path.join(lock, 'taking'), '999998\n');
+  fs.rmSync(path.join(beadsExportDir(folder), 'issues.jsonl'), { force: true });
+  runScript(folder, bd.bin, 'once');
+  assert.ok(!fs.existsSync(path.join(beadsExportDir(folder), 'issues.jsonl')), 'a fresh taking file is respected');
+  const old = new Date(Date.now() - 5 * 60_000);
+  fs.utimesSync(path.join(lock, 'taking'), old, old);
+  runScript(folder, bd.bin, 'once');
+  assert.ok(fs.existsSync(path.join(beadsExportDir(folder), 'issues.jsonl')), 'an old one is cleared');
+  assert.ok(!fs.existsSync(lock));
+});
+
 test('beads-export.sh start returns at once and leaves one copy running', () => {
   if (posixOnly) return;
   const root = tmp();
